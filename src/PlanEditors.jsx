@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { EXERCISE_ICONS } from "./planSettings.js";
+import { formatBodyWeight, formatCircumference } from "./unitDisplay.js";
 
 const fieldStyle = (palette) => ({
   background: palette.panelAlt,
@@ -103,26 +104,37 @@ export default function PlanEditors({
       />
 
       <div className="font-mono mb-1" style={{ color: palette.textFaint, fontSize: 10 }}>Milestones (weight lb, body fat %, waist cm)</div>
-      {draft.milestones.map((row, index) => (
-        <div key={index} className="flex gap-1 mb-1 items-center">
-          <input type="number" inputMode="decimal" value={row.weight} placeholder="lb" onChange={(e) => {
-            const next = draft.milestones.slice();
-            next[index] = { ...row, weight: e.target.value };
-            patch({ milestones: next });
-          }} className="font-mono rounded-lg px-2 py-1.5 text-sm outline-none border w-full" style={fieldStyle(palette)} />
-          <input type="number" inputMode="decimal" value={row.bodyFat} placeholder="bf" onChange={(e) => {
-            const next = draft.milestones.slice();
-            next[index] = { ...row, bodyFat: e.target.value };
-            patch({ milestones: next });
-          }} className="font-mono rounded-lg px-2 py-1.5 text-sm outline-none border w-full" style={fieldStyle(palette)} />
-          <input type="number" inputMode="decimal" value={row.waist} placeholder="cm" onChange={(e) => {
-            const next = draft.milestones.slice();
-            next[index] = { ...row, waist: e.target.value };
-            patch({ milestones: next });
-          }} className="font-mono rounded-lg px-2 py-1.5 text-sm outline-none border w-full" style={fieldStyle(palette)} />
-          <button type="button" onClick={() => patch({ milestones: draft.milestones.filter((_, i) => i !== index) })} aria-label="Remove milestone" style={{ color: palette.textFaint }}>×</button>
-        </div>
-      ))}
+      {draft.milestones.map((row, index) => {
+        const weightHint = formatBodyWeight(row.weight);
+        const waistHint = formatCircumference(row.waist);
+        return (
+          <div key={index} className="mb-2">
+            <div className="flex gap-1 items-center">
+              <input type="number" inputMode="decimal" value={row.weight} placeholder="lb" onChange={(e) => {
+                const next = draft.milestones.slice();
+                next[index] = { ...row, weight: e.target.value };
+                patch({ milestones: next });
+              }} className="font-mono rounded-lg px-2 py-1.5 text-sm outline-none border w-full min-w-0" style={fieldStyle(palette)} />
+              <input type="number" inputMode="decimal" value={row.bodyFat} placeholder="bf" onChange={(e) => {
+                const next = draft.milestones.slice();
+                next[index] = { ...row, bodyFat: e.target.value };
+                patch({ milestones: next });
+              }} className="font-mono rounded-lg px-2 py-1.5 text-sm outline-none border w-full min-w-0" style={fieldStyle(palette)} />
+              <input type="number" inputMode="decimal" value={row.waist} placeholder="cm" onChange={(e) => {
+                const next = draft.milestones.slice();
+                next[index] = { ...row, waist: e.target.value };
+                patch({ milestones: next });
+              }} className="font-mono rounded-lg px-2 py-1.5 text-sm outline-none border w-full min-w-0" style={fieldStyle(palette)} />
+              <button type="button" onClick={() => patch({ milestones: draft.milestones.filter((_, i) => i !== index) })} aria-label="Remove milestone" style={{ color: palette.textFaint }}>×</button>
+            </div>
+            {(weightHint || waistHint) && (
+              <div className="font-mono mt-1" style={{ color: palette.textFaint, fontSize: 10, lineHeight: 1.4 }}>
+                {[weightHint, waistHint].filter(Boolean).join(" · ")}
+              </div>
+            )}
+          </div>
+        );
+      })}
       <div className="mb-3">
         <SmallButton palette={palette} onClick={() => patch({ milestones: [...draft.milestones, { weight: "", bodyFat: "", waist: "" }] })}>Add milestone</SmallButton>
       </div>

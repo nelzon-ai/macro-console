@@ -50,6 +50,15 @@ import {
   hasPlanFields,
 } from "./planSettings.js";
 import PlanEditors from "./PlanEditors.jsx";
+import {
+  bodyWeightDisplay,
+  bodyWeightSource,
+  circumferenceDisplay,
+  formatBodyWeight,
+  formatCircumference,
+  toRoundedPounds,
+  weightUnitOf,
+} from "./unitDisplay.js";
 
 // ---------------------------------------------------------------------------
 // Palette / tokens — warm charcoal "instrument console" theme.
@@ -410,6 +419,17 @@ function readUiFlag(key) {
 }
 function writeUiFlag(key, open) {
   try { localStorage.setItem(key, open ? "1" : "0"); } catch (e) {}
+}
+function latestWeightReading(entries) {
+  const rows = (entries || []).filter((entry) => entry && entry.weight != null && entry.weight !== "" && Number.isFinite(Number(entry.weight)));
+  rows.sort((a, b) => String(a.date).localeCompare(String(b.date)));
+  if (!rows.length) return null;
+  const latest = rows[rows.length - 1];
+  const previous = rows.length > 1 ? rows[rows.length - 2] : null;
+  const latestLb = toRoundedPounds(latest.weight, weightUnitOf(latest));
+  const previousLb = previous ? toRoundedPounds(previous.weight, weightUnitOf(previous)) : null;
+  const delta = latestLb == null || previousLb == null ? null : Math.round((latestLb - previousLb) * 10) / 10;
+  return { display: bodyWeightDisplay(latest.weight, weightUnitOf(latest)), delta };
 }
 function latestReading(entries, key) {
   const rows = (entries || []).filter((entry) => entry && entry[key] != null && entry[key] !== "" && Number.isFinite(Number(entry[key])));
@@ -810,7 +830,8 @@ function AngleCarousel({ angle, photos, photoCache, loading, onDelete, onEditDat
   const dataUrl = photoCache[current.id];
   const dayWeight = history.find((h) => h.date === current.date && h.weight != null);
   const dayBf = bodyComp.find((e) => e.date === current.date && e.bodyFatPct != null);
-  const context = [dayWeight ? `${dayWeight.weight} lbs` : null, dayBf ? `${dayBf.bodyFatPct}% BF` : null].filter(Boolean).join(" · ");
+  const dayWeightText = dayWeight ? formatBodyWeight(dayWeight.weight, weightUnitOf(dayWeight)) : "";
+  const context = [dayWeightText || null, dayBf ? `${dayBf.bodyFatPct}% BF` : null].filter(Boolean).join(" · ");
   const goTo = (delta) => setSelectedId(photos[(index + delta + photos.length) % photos.length].id);
   return (
     <div>
@@ -850,7 +871,7 @@ function AngleCarousel({ angle, photos, photoCache, loading, onDelete, onEditDat
               {shortDate(current.date)} <Pencil size={10} style={{ color: palette.textFaint }} />
             </button>
           )}
-          {context && <div className="font-mono" style={{ color: palette.amber, fontSize: 10 }}>{context}</div>}
+          {context && <div className="font-mono" style={{ color: palette.amber, fontSize: 10, lineHeight: 1.35 }}>{context}</div>}
           <div className="font-mono" style={{ color: palette.textFaint, fontSize: 10 }}>{index + 1} / {photos.length}</div>
         </div>
 
@@ -3125,10 +3146,10 @@ export default function MacroConsole() {
   // tracking entirely. History wins when a date has both, since it's the day's
   // official logged value; bodyComp fills in any date history is missing.
   const weightByDate = new Map();
-  bodyComp.forEach((e) => { if (e.weight != null) weightByDate.set(e.date, e.weight); });
-  history.forEach((h) => { if (h.weight != null) weightByDate.set(h.date, h.weight); });
+  bodyComp.forEach((e) => { if (e.weight != null) weightByDate.set(e.date, { weight: e.weight, unit: weightUnitOf(e) }); });
+  history.forEach((h) => { if (h.weight != null) weightByDate.set(h.date, { weight: h.weight, unit: weightUnitOf(h) }); });
   const mergedWeightSeries = [...weightByDate.entries()]
-    .map(([date, weight]) => ({ date, weight }))
+    .map(([date, src]) => ({ date, weight: src.weight, unit: src.unit }))
     .sort((a, b) => a.date.localeCompare(b.date));
   const weightTrendData = mergedWeightSeries
     .filter((h) => !weightTrendCutoff || h.date >= weightTrendCutoff)
@@ -3193,6 +3214,16 @@ export default function MacroConsole() {
     ? (milestoneRows.find((row) => row.weight < currentTrackedWeight - 0.1) || milestoneRows[milestoneRows.length - 1])
     : null;
   const latestWaistEntry = [...measurements].reverse().find((m) => m.waist != null);
+  const todayWeightReading = (() => {
+    const today = todayStr();
+    if (dateStr === today && dayData.weight != null && dayData.weight !== "") {
+      return { value: dayData.weight, unit: "lb" };
+    }
+    const fromHistory = history.find((h) => h.date === today && h.weight != null && h.weight !== "");
+    if (fromHistory) return bodyWeightSource(fromHistory);
+    const fromScan = [...bodyComp].reverse().find((e) => e && e.date === today && e.weight != null && e.weight !== "");
+    return fromScan ? bodyWeightSource(fromScan) : null;
+  })();
 
   function renderQuickLogBody() {
     return (
@@ -3479,21 +3510,32 @@ export default function MacroConsole() {
               {homeProgressExpanded && (
                 <div className="mt-3">
                   {goalWeightTarget != null && (
-                    <div className="flex items-center justify-between mb-1">
-                      <span className="font-mono" style={{ color: palette.textFaint, fontSize: 11 }}>target {goalWeightTarget} lbs</span>
+                    <div className="mb-1">
+                      <span className="font-mono" style={{ color: palette.textFaint, fontSize: 11, lineHeight: 1.4 }}>target {formatBodyWeight(goalWeightTarget)}</span>
                     </div>
                   )}
                   {goalWeightProgressPct != null ? (
                     <>
-                      <div className="flex items-baseline justify-between mb-1">
-                        <span className="font-mono text-lg" style={{ color: palette.text }}>{goalCurrentWeight} lbs</span>
-                        <span className="font-mono" style={{ color: palette.amber, fontSize: 13 }}>{goalWeightProgressPct}%</span>
+                      <div className="flex items-baseline justify-between gap-2 mb-1">
+                        <div className="min-w-0">
+                          {(() => {
+                            const shown = bodyWeightDisplay(goalCurrentWeight);
+                            if (!shown) return null;
+                            return (
+                              <>
+                                <div className="font-mono text-lg" style={{ color: palette.text, lineHeight: 1.15 }}>{shown.pounds}</div>
+                                <div className="font-mono" style={{ color: palette.textFaint, fontSize: 12, lineHeight: 1.3 }}>{shown.stone}</div>
+                              </>
+                            );
+                          })()}
+                        </div>
+                        <span className="font-mono flex-shrink-0" style={{ color: palette.amber, fontSize: 13 }}>{goalWeightProgressPct}%</span>
                       </div>
                       <div className="h-2 rounded-full" style={{ background: palette.panelAlt }}>
                         <div className="h-2 rounded-full" style={{ width: `${goalWeightProgressPct}%`, background: palette.amber, transition: "width 0.6s ease" }} />
                       </div>
-                      <div className="font-mono mt-1" style={{ color: palette.textFaint, fontSize: 11 }}>
-                        from {goalStartWeight} lbs down to {goalWeightTarget} lbs
+                      <div className="font-mono mt-1" style={{ color: palette.textFaint, fontSize: 11, lineHeight: 1.45 }}>
+                        from {formatBodyWeight(goalStartWeight)} down to {formatBodyWeight(goalWeightTarget)}
                       </div>
                     </>
                   ) : (
@@ -3524,8 +3566,8 @@ export default function MacroConsole() {
                       </div>
                       <div className="font-mono" style={{ color: palette.textMuted, fontSize: 11, lineHeight: 1.5 }}>
                         {plateau.reliable
-                          ? `Your 7-day average is ${plateau.change > 0 ? `up ${plateau.change}` : plateau.change === 0 ? "level" : `only ${Math.abs(plateau.change)} lbs down`}${plateau.change === 0 ? "" : plateau.change > 0 ? " lbs" : ""} on the week before, and the last two weeks were logged cleanly — a small cut of about 100–150 cal/day could be worth trying.`
-                          : `Your 7-day average is ${plateau.change > 0 ? `up ${plateau.change} lbs` : plateau.change === 0 ? "level" : `only ${Math.abs(plateau.change)} lbs down`} on the week before, but ${[plateau.unlogged ? `${plateau.unlogged} unlogged day${plateau.unlogged > 1 ? "s" : ""}` : null, plateau.over ? `${plateau.over} over-target day${plateau.over > 1 ? "s" : ""}` : null].filter(Boolean).join(" and ")} in the last 14 mean this probably isn't a target problem. Get a clean week or two logged before changing calories.`}
+                          ? `Your 7-day average is ${plateau.change > 0 ? `up ${formatBodyWeight(plateau.change)}` : plateau.change === 0 ? "level" : `only ${formatBodyWeight(Math.abs(plateau.change))} down`} on the week before, and the last two weeks were logged cleanly — a small cut of about 100–150 cal/day could be worth trying.`
+                          : `Your 7-day average is ${plateau.change > 0 ? `up ${formatBodyWeight(plateau.change)}` : plateau.change === 0 ? "level" : `only ${formatBodyWeight(Math.abs(plateau.change))} down`} on the week before, but ${[plateau.unlogged ? `${plateau.unlogged} unlogged day${plateau.unlogged > 1 ? "s" : ""}` : null, plateau.over ? `${plateau.over} over-target day${plateau.over > 1 ? "s" : ""}` : null].filter(Boolean).join(" and ")} in the last 14 mean this probably isn't a target problem. Get a clean week or two logged before changing calories.`}
                       </div>
                     </div>
                   )}
@@ -3533,20 +3575,20 @@ export default function MacroConsole() {
                   {nextMilestone && (
                     <div className="mt-3 pt-3 border-t" style={{ borderColor: palette.border }}>
                       <span className="font-display uppercase" style={{ color: palette.textMuted, fontSize: 12, letterSpacing: "0.1em" }}>Next milestone</span>
-                      <div className="flex items-baseline justify-between mt-1 mb-1">
-                        <span className="font-mono text-lg" style={{ color: palette.text }}>{nextMilestone.weight} lbs</span>
-                        <span className="font-mono" style={{ color: palette.textFaint, fontSize: 11 }}>
-                          {Math.max(0, Math.round((currentTrackedWeight - nextMilestone.weight) * 10) / 10)} lbs to go
+                      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 mt-1 mb-1">
+                        <span className="font-mono text-lg" style={{ color: palette.text, lineHeight: 1.25 }}>{formatBodyWeight(nextMilestone.weight)}</span>
+                        <span className="font-mono" style={{ color: palette.textFaint, fontSize: 11, lineHeight: 1.35 }}>
+                          {formatBodyWeight(Math.max(0, Math.round((currentTrackedWeight - nextMilestone.weight) * 10) / 10))} to go
                         </span>
                       </div>
                       {(nextMilestone.bodyFat != null || nextMilestone.waist != null) && (
-                        <div className="font-mono" style={{ color: palette.textFaint, fontSize: 11 }}>
-                          Projected: {nextMilestone.bodyFat != null ? `~${nextMilestone.bodyFat}% body fat` : ""}{nextMilestone.bodyFat != null && nextMilestone.waist != null ? ", " : ""}{nextMilestone.waist != null ? `~${nextMilestone.waist}cm waist` : ""}
+                        <div className="font-mono" style={{ color: palette.textFaint, fontSize: 11, lineHeight: 1.45 }}>
+                          Projected: {nextMilestone.bodyFat != null ? `~${nextMilestone.bodyFat}% body fat` : ""}{nextMilestone.bodyFat != null && nextMilestone.waist != null ? ", " : ""}{nextMilestone.waist != null ? `~${formatCircumference(nextMilestone.waist)} waist` : ""}
                         </div>
                       )}
                       {(goalCurrentBf != null || latestWaistEntry) && (
-                        <div className="font-mono mt-1" style={{ color: palette.steel, fontSize: 11 }}>
-                          Your latest: {goalCurrentBf != null ? `${goalCurrentBf}% BF` : ""}{goalCurrentBf != null && latestWaistEntry ? " · " : ""}{latestWaistEntry ? `${latestWaistEntry.waist}cm waist` : ""}
+                        <div className="font-mono mt-1" style={{ color: palette.steel, fontSize: 11, lineHeight: 1.45 }}>
+                          Your latest: {goalCurrentBf != null ? `${goalCurrentBf}% BF` : ""}{goalCurrentBf != null && latestWaistEntry ? " · " : ""}{latestWaistEntry ? `${formatCircumference(latestWaistEntry.waist)} waist` : ""}
                         </div>
                       )}
                     </div>
@@ -3948,7 +3990,7 @@ export default function MacroConsole() {
                 <Scale size={14} style={{ color: palette.amber }} />
                 <Label>Log today's weigh-in</Label>
               </div>
-              <div className="grid grid-cols-3 gap-2 mb-3">
+              <div className="grid grid-cols-3 gap-2 mb-2">
                 {[["weight", "Weight (lb)"], ["bodyFatPct", "Body fat %"], ["bmi", "BMI"]].map(([k, lbl]) => (
                   <div key={k}>
                     <div className="font-mono mb-1" style={{ color: palette.textFaint, fontSize: 10 }}>{lbl}</div>
@@ -3956,6 +3998,13 @@ export default function MacroConsole() {
                   </div>
                 ))}
               </div>
+              {formatBodyWeight(scanForm.weight) ? (
+                <div className="font-mono mb-3" style={{ color: palette.textMuted, fontSize: 11, lineHeight: 1.4 }}>{formatBodyWeight(scanForm.weight)}</div>
+              ) : todayWeightReading && formatBodyWeight(todayWeightReading.value, todayWeightReading.unit) ? (
+                <div className="font-mono mb-3" style={{ color: palette.textMuted, fontSize: 11, lineHeight: 1.4 }}>
+                  Logged today {formatBodyWeight(todayWeightReading.value, todayWeightReading.unit)}
+                </div>
+              ) : null}
               <Button onClick={logScanManual} full>Log weigh-in</Button>
             </Panel>
             ) : (
@@ -4021,8 +4070,8 @@ export default function MacroConsole() {
                   <div key={key}>
                     <div className="font-mono mb-1" style={{ color: palette.textFaint, fontSize: 10 }}>{lbl} (cm)</div>
                     <NumInput value={measureForm[key]} onChange={(v) => setMeasureForm({ ...measureForm, [key]: v })} placeholder="—" wide />
-                    {key === "waist" && measureForm.waist !== "" && !isNaN(Number(measureForm.waist)) && (
-                      <div className="font-mono mt-1" style={{ color: palette.textFaint, fontSize: 10 }}>{(Number(measureForm.waist) / 2.54).toFixed(1)}in</div>
+                    {formatCircumference(measureForm[key]) && (
+                      <div className="font-mono mt-1" style={{ color: palette.textFaint, fontSize: 10, lineHeight: 1.35 }}>{formatCircumference(measureForm[key])}</div>
                     )}
                   </div>
                 ))}
@@ -4128,22 +4177,36 @@ export default function MacroConsole() {
               <Label>Latest</Label>
               <div className="grid grid-cols-2 gap-2 mt-2">
                 {[
-                  ["Weight", latestReading(bodyComp, "weight"), "lb", false],
-                  ["Body fat", latestReading(bodyComp, "bodyFatPct"), "%", false],
-                  ["Muscle", latestReading(bodyComp, "muscleMass"), "lb", true],
-                  ["Waist", latestReading(measurements, "waist"), "cm", false],
-                ].map(([label, reading, unit, higherIsBetter]) => {
+                  ["Weight", latestWeightReading(bodyComp), "weight", false],
+                  ["Body fat", latestReading(bodyComp, "bodyFatPct"), "pct", false],
+                  ["Muscle", latestReading(bodyComp, "muscleMass"), "mass", true],
+                  ["Waist", latestReading(measurements, "waist"), "circ", false],
+                ].map(([label, reading, kind, higherIsBetter]) => {
                   const delta = reading && reading.delta;
                   const arrow = delta == null ? "" : delta > 0 ? "▲" : delta < 0 ? "▼" : "–";
                   const good = delta == null || delta === 0 ? null : higherIsBetter ? delta > 0 : delta < 0;
                   const deltaColor = good == null ? palette.textMuted : good ? palette.olive : palette.rust;
+                  const circ = kind === "circ" && reading ? circumferenceDisplay(reading.value) : null;
+                  const weight = kind === "weight" && reading ? reading.display : null;
                   return (
                     <div key={label} className="rounded-lg px-2 py-2" style={{ background: palette.panelAlt, minHeight: 64 }}>
                       <div className="font-display uppercase" style={{ color: palette.textFaint, fontSize: 10, letterSpacing: "0.05em" }}>{label}</div>
-                      <div className="font-mono" style={{ color: palette.text, fontSize: 18, lineHeight: 1.2 }}>
-                        {reading ? formatMeasure(reading.value) : "—"}
-                        {reading ? <span style={{ color: palette.textFaint, fontSize: 11 }}>{` ${unit}`}</span> : null}
-                      </div>
+                      {weight ? (
+                        <>
+                          <div className="font-mono" style={{ color: palette.text, fontSize: 18, lineHeight: 1.15 }}>{weight.pounds}</div>
+                          <div className="font-mono" style={{ color: palette.textFaint, fontSize: 11, lineHeight: 1.3 }}>{weight.stone}</div>
+                        </>
+                      ) : circ ? (
+                        <>
+                          <div className="font-mono" style={{ color: palette.text, fontSize: 18, lineHeight: 1.15 }}>{circ.cm}</div>
+                          <div className="font-mono" style={{ color: palette.textFaint, fontSize: 11, lineHeight: 1.3 }}>{circ.inches}</div>
+                        </>
+                      ) : (
+                        <div className="font-mono" style={{ color: palette.text, fontSize: 18, lineHeight: 1.2 }}>
+                          {reading ? formatMeasure(reading.value) : "—"}
+                          {reading ? <span style={{ color: palette.textFaint, fontSize: 11 }}>{kind === "pct" ? "%" : kind === "mass" ? " lb" : ""}</span> : null}
+                        </div>
+                      )}
                       <div className="font-mono" style={{ color: deltaColor, fontSize: 11, minHeight: 16 }}>
                         {delta == null ? "" : `${arrow} ${delta > 0 ? "+" : ""}${formatMeasure(delta)}`}
                       </div>
@@ -4224,12 +4287,23 @@ export default function MacroConsole() {
                     <Label>Weight change</Label>
                     {stats.weightChange != null ? (
                       <>
-                        <div className="font-mono text-xl" style={{ color: stats.weightChange <= 0 ? palette.olive : palette.rust }}>
-                          {stats.weightChange > 0 ? "+" : ""}{stats.weightChange} lbs
-                        </div>
-                        <div className="font-mono" style={{ color: palette.textFaint, fontSize: 11 }}>
-                          {stats.weightPerWeek > 0 ? "+" : ""}{stats.weightPerWeek} lbs/wk
-                        </div>
+                        {(() => {
+                          const change = bodyWeightDisplay(stats.weightChange, "lb", { signed: true });
+                          const perWeek = bodyWeightDisplay(stats.weightPerWeek, "lb", { signed: true, suffix: "/wk" });
+                          if (!change) return null;
+                          return (
+                            <>
+                              <div className="font-mono text-xl" style={{ color: stats.weightChange <= 0 ? palette.olive : palette.rust, lineHeight: 1.15 }}>{change.pounds}</div>
+                              <div className="font-mono" style={{ color: palette.textFaint, fontSize: 11, lineHeight: 1.3 }}>{change.stone}</div>
+                              {perWeek && (
+                                <div className="font-mono mt-1" style={{ color: palette.textFaint, fontSize: 11, lineHeight: 1.35 }}>
+                                  <div>{perWeek.pounds}</div>
+                                  <div>{perWeek.stone}</div>
+                                </div>
+                              )}
+                            </>
+                          );
+                        })()}
                       </>
                     ) : (
                       <div className="font-mono" style={{ color: palette.textFaint, fontSize: 12 }}>Not enough weigh-ins</div>
@@ -4279,14 +4353,22 @@ export default function MacroConsole() {
 
                 {weightTrendData.length > 1 && (
                   <Panel className="mb-3">
-                    <Label>Weight · {weightTrendData.length} logged days</Label>
+                    <div className="font-display uppercase" style={{ color: palette.textMuted, fontSize: 12, letterSpacing: "0.1em" }}>Weight · {weightTrendData.length} logged days</div>
+                    <div className="font-mono mb-2" style={{ color: palette.textFaint, fontSize: 11, lineHeight: 1.35 }}>
+                      {formatBodyWeight(weightTrendData[weightTrendData.length - 1].weight, weightTrendData[weightTrendData.length - 1].unit)}
+                    </div>
                     <div style={{ height: 140 }}>
                       <ResponsiveContainer width="100%" height="100%">
                         <LineChart data={weightTrendData} margin={{ top: 4, right: 8, left: 0, bottom: 0 }}>
                           <CartesianGrid stroke={palette.border} strokeDasharray="3 3" vertical={false} />
                           <XAxis dataKey="label" tick={{ fill: palette.textFaint, fontSize: 10 }} axisLine={{ stroke: palette.border }} tickLine={false} />
                           <YAxis tick={{ fill: palette.textFaint, fontSize: 10 }} axisLine={false} tickLine={false} width={46} domain={["dataMin - 2", "dataMax + 2"]} />
-                          <Tooltip contentStyle={{ background: palette.panelAlt, border: `1px solid ${palette.border}`, borderRadius: 8, fontSize: 12 }} labelStyle={{ color: palette.text }} />
+                          <Tooltip
+                            formatter={(value, _name, item) => [formatBodyWeight(value, item && item.payload ? item.payload.unit : "lb"), "Weight"]}
+                            contentStyle={{ background: palette.panelAlt, border: `1px solid ${palette.border}`, borderRadius: 8, fontSize: 12, whiteSpace: "normal" }}
+                            labelStyle={{ color: palette.text }}
+                            wrapperStyle={{ maxWidth: 240, whiteSpace: "normal", zIndex: 20 }}
+                          />
                           <Line type="monotone" dataKey="weight" stroke={palette.olive} strokeWidth={2} dot={{ r: 2 }} connectNulls={false} />
                         </LineChart>
                       </ResponsiveContainer>
@@ -4315,11 +4397,9 @@ export default function MacroConsole() {
 
             {waistTrend.length > 1 && (
               <Panel className="mb-3">
-                <div className="flex items-center justify-between mb-1">
-                  <Label>Waist (cm) · last {waistTrend.length} logs</Label>
-                  <span className="font-mono" style={{ color: palette.textFaint, fontSize: 11 }}>
-                    latest: {(waistTrend[waistTrend.length - 1].waist / 2.54).toFixed(1)}in
-                  </span>
+                <div className="font-display uppercase" style={{ color: palette.textMuted, fontSize: 12, letterSpacing: "0.1em" }}>Waist · last {waistTrend.length} logs</div>
+                <div className="font-mono mb-2" style={{ color: palette.textFaint, fontSize: 11, lineHeight: 1.35 }}>
+                  {formatCircumference(waistTrend[waistTrend.length - 1].waist)}
                 </div>
                 <div style={{ height: 140 }}>
                   <ResponsiveContainer width="100%" height="100%">
@@ -4327,7 +4407,12 @@ export default function MacroConsole() {
                       <CartesianGrid stroke={palette.border} strokeDasharray="3 3" vertical={false} />
                       <XAxis dataKey="label" tick={{ fill: palette.textFaint, fontSize: 10 }} axisLine={{ stroke: palette.border }} tickLine={false} />
                       <YAxis tick={{ fill: palette.textFaint, fontSize: 10 }} axisLine={false} tickLine={false} width={46} domain={["dataMin - 2", "dataMax + 2"]} />
-                      <Tooltip contentStyle={{ background: palette.panelAlt, border: `1px solid ${palette.border}`, borderRadius: 8, fontSize: 12 }} labelStyle={{ color: palette.text }} />
+                      <Tooltip
+                        formatter={(value) => [formatCircumference(value), "Waist"]}
+                        contentStyle={{ background: palette.panelAlt, border: `1px solid ${palette.border}`, borderRadius: 8, fontSize: 12, whiteSpace: "normal" }}
+                        labelStyle={{ color: palette.text }}
+                        wrapperStyle={{ maxWidth: 240, whiteSpace: "normal", zIndex: 20 }}
+                      />
                       <Line type="monotone" dataKey="waist" stroke={palette.steel} strokeWidth={2} dot={{ r: 3 }} connectNulls={false} />
                     </LineChart>
                   </ResponsiveContainer>
@@ -4396,8 +4481,8 @@ export default function MacroConsole() {
                         <button onClick={() => setExpandedBcDate(isExpanded ? null : e.date)} className="w-full flex items-center justify-between px-3 py-2 text-left">
                           <div className="min-w-0 pr-2">
                             <div className="text-sm" style={{ color: palette.text }}>{shortDate(e.date)}</div>
-                            <div className="font-mono" style={{ color: palette.textFaint, fontSize: 11 }}>
-                              {e.weight != null ? `${e.weight} lbs` : "—"}
+                            <div className="font-mono" style={{ color: palette.textFaint, fontSize: 11, lineHeight: 1.4 }}>
+                              {e.weight != null ? formatBodyWeight(e.weight, weightUnitOf(e)) : "—"}
                               {e.bodyFatPct != null ? ` · ${e.bodyFatPct}% BF` : ""}
                               {e.bmi != null ? ` · BMI ${e.bmi}` : ""}
                             </div>
@@ -4407,8 +4492,8 @@ export default function MacroConsole() {
                         {isExpanded && (
                           <div className="px-3 pb-3 grid grid-cols-2 gap-x-3 gap-y-1">
                             {BC_FIELDS.map(([key, lbl, unit]) => e[key] != null && (
-                              <div key={key} className="font-mono" style={{ color: palette.textMuted, fontSize: 11 }}>
-                                {lbl}: <span style={{ color: palette.text }}>{e[key]}{unit}</span>
+                              <div key={key} className="font-mono" style={{ color: palette.textMuted, fontSize: 11, lineHeight: 1.4 }}>
+                                {lbl}: <span style={{ color: palette.text }}>{key === "weight" ? formatBodyWeight(e[key], weightUnitOf(e)) : `${e[key]}${unit}`}</span>
                               </div>
                             ))}
                           </div>
@@ -4435,8 +4520,11 @@ export default function MacroConsole() {
                   {[...measurements].reverse().map((e) => (
                     <div key={e.date} className="rounded-lg px-3 py-2" style={{ background: palette.panelAlt }}>
                       <div className="text-sm mb-1" style={{ color: palette.text }}>{shortDate(e.date)}</div>
-                      <div className="font-mono" style={{ color: palette.textFaint, fontSize: 11 }}>
-                        {MEASURE_FIELDS.map(([key, lbl]) => e[key] != null ? `${lbl} ${e[key]}cm${key === "waist" ? ` (${(e[key] / 2.54).toFixed(1)}in)` : ""}` : null).filter(Boolean).join(" · ") || "—"}
+                      <div className="font-mono flex flex-wrap gap-x-2 gap-y-0.5" style={{ color: palette.textFaint, fontSize: 11, lineHeight: 1.45 }}>
+                        {MEASURE_FIELDS.map(([key, lbl]) => e[key] != null ? (
+                          <span key={key} style={{ whiteSpace: "nowrap" }}>{lbl} {formatCircumference(e[key])}</span>
+                        ) : null)}
+                        {MEASURE_FIELDS.every(([key]) => e[key] == null) ? "—" : null}
                       </div>
                     </div>
                   ))}
@@ -4975,9 +5063,14 @@ export default function MacroConsole() {
                 {[
                   ["startWeight", "Starting weight (lbs)"], ["startBodyFatPct", "Starting body fat (%)"], ["goalWeight", "Goal weight (lbs)"], ["goalBodyFatPct", "Goal body fat (%)"],
                 ].map(([key, lbl]) => (
-                  <div key={key} className="flex items-center justify-between gap-3">
-                    <span className="text-sm" style={{ color: palette.textMuted }}>{lbl}</span>
-                    <NumInput value={targetForm[key]} onChange={(v) => setTargetForm({ ...targetForm, [key]: v })} placeholder="—" />
+                  <div key={key}>
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-sm" style={{ color: palette.textMuted }}>{lbl}</span>
+                      <NumInput value={targetForm[key]} onChange={(v) => setTargetForm({ ...targetForm, [key]: v })} placeholder="—" />
+                    </div>
+                    {(key === "startWeight" || key === "goalWeight") && formatBodyWeight(targetForm[key]) && (
+                      <div className="font-mono text-right mt-1" style={{ color: palette.textFaint, fontSize: 10, lineHeight: 1.35 }}>{formatBodyWeight(targetForm[key])}</div>
+                    )}
                   </div>
                 ))}
               </div>
