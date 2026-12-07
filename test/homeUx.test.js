@@ -229,6 +229,8 @@ test("the last portion and a three-day-old batch leave leftovers without deletin
 test("sync indicator is green when synced, amber while waiting, and red only on a real failure", () => {
   assert.deepEqual(syncIndicator(null, { state: "idle", pending: false }), { tone: "idle", text: "" });
   assert.equal(syncIndicator(null, { state: "pending", pending: true, code: "offline", message: "You're offline." }).tone, "pending");
+  assert.equal(syncIndicator(null, { state: "pending", pending: true, code: "pending", message: "Waiting to sync" }).text, "Waiting to sync");
+  assert.equal(syncIndicator(null, { state: "pending", pending: true, code: "conflict", message: "GitHub was mid-update." }).text, "Sync waiting to retry");
   assert.equal(syncIndicator({ ok: false, problem: "Latest upload failed" }, { state: "pending", pending: true, code: "network" }).tone, "pending");
   assert.equal(syncIndicator({ ok: false, problem: "Latest upload failed" }, { state: "error", pending: false, message: "Paste a token first." }).tone, "error");
   const synced = syncIndicator(

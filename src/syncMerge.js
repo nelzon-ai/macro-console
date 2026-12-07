@@ -62,10 +62,12 @@ function newerSide(localAt, remoteAt) {
   return "tie";
 }
 
+const ACTIVITY_STAMP_KEYS = new Set(["updatedAt", "waterUpdatedAt", "stepsUpdatedAt"]);
+
 function stable(value) {
   if (Array.isArray(value)) return `[${value.map((item) => stable(item)).join(",")}]`;
   if (isObject(value)) {
-    return `{${Object.keys(value).filter((key) => key !== "updatedAt").sort().map((key) => `${JSON.stringify(key)}:${stable(value[key])}`).join(",")}}`;
+    return `{${Object.keys(value).filter((key) => !ACTIVITY_STAMP_KEYS.has(key)).sort().map((key) => `${JSON.stringify(key)}:${stable(value[key])}`).join(",")}}`;
   }
   return JSON.stringify(value);
 }
@@ -188,6 +190,70 @@ function chooseUpdatedAt(localAt, remoteAt, _now, side) {
   return localAt || remoteAt || null;
 }
 
+function activityNumber(value) {
+  if (value == null || value === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+// A missing total, or a 0 left behind by a partial day, is not an edit.
+// A stamp means this side set the number on purpose, including setting it to 0.
+function activityBlank(value, stamp) {
+  if (timeOf(stamp) != null) return false;
+  const n = activityNumber(value);
+  return n == null || n === 0;
+}
+
+// Water and steps do not follow the rest of the day's timestamp. A later meal
+// must not replace them. With no field stamp, the higher total wins so an
+// older number is not thrown away. A stamp is an edit of that field: the
+// newer stamp wins, even when the number is lower.
+function mergeActivityTotal(local, remote, localAt, remoteAt) {
+  const localNum = activityNumber(local);
+  const remoteNum = activityNumber(remote);
+  const localIsBlank = activityBlank(local, localAt);
+  const remoteIsBlank = activityBlank(remote, remoteAt);
+  if (localIsBlank && remoteIsBlank) {
+    return { value: localNum == null ? remoteNum : localNum, conflict: false, at: null };
+  }
+  if (localIsBlank) return { value: remoteNum, conflict: false, at: remoteAt || null };
+  if (remoteIsBlank) return { value: localNum, conflict: false, at: localAt || null };
+  if (localNum === remoteNum) {
+    const side = newerSide(localAt, remoteAt);
+    const at = side === "remote" ? (remoteAt || localAt || null) : (localAt || remoteAt || null);
+    return { value: localNum, conflict: false, at };
+  }
+  const localStamp = timeOf(localAt) != null;
+  const remoteStamp = timeOf(remoteAt) != null;
+  if (localStamp || remoteStamp) {
+    let side = "tie";
+    if (localStamp && !remoteStamp) side = "local";
+    else if (remoteStamp && !localStamp) side = "remote";
+    else side = newerSide(localAt, remoteAt);
+    if (side !== "tie") {
+      const remoteWins = side === "remote";
+      return {
+        value: remoteWins ? remoteNum : localNum,
+        conflict: true,
+        dropped: remoteWins ? localNum : remoteNum,
+        resolution: remoteWins ? "remote" : "local",
+        at: remoteWins ? remoteAt : localAt,
+      };
+    }
+  }
+  if ((remoteNum || 0) > (localNum || 0)) {
+    return { value: remoteNum, conflict: true, dropped: localNum, resolution: "remote", at: remoteAt || null };
+  }
+  return { value: localNum, conflict: true, dropped: remoteNum, resolution: "local", at: localAt || null };
+}
+
+function writeActivityFields(target, water, steps) {
+  target.water = water.value == null ? 0 : water.value;
+  target.steps = steps.value == null ? null : steps.value;
+  if (water.at) target.waterUpdatedAt = water.at;
+  if (steps.at) target.stepsUpdatedAt = steps.at;
+}
+
 function mergeScalar(local, remote, localAt, remoteAt, mode) {
   if (sameValue(local, remote)) return { value: local !== undefined ? local : remote, conflict: false };
   const side = newerSide(localAt, remoteAt);
@@ -264,8 +330,12 @@ function mergeHistoryRecords(local, remote, conflicts, now) {
   ]);
   fields.delete("date");
   fields.delete("updatedAt");
+  fields.delete("water");
+  fields.delete("steps");
+  fields.delete("waterUpdatedAt");
+  fields.delete("stepsUpdatedAt");
   for (const field of fields) {
-    const mode = MACRO_KEYS.includes(field) || field === "water" || field === "steps"
+    const mode = MACRO_KEYS.includes(field)
       ? "max"
       : field === "workoutDone"
         ? "or"
@@ -276,6 +346,11 @@ function mergeHistoryRecords(local, remote, conflicts, now) {
       recordFieldConflict(conflicts, "history", out.date, out.date, merged.resolution, { [field]: merged.dropped }, now);
     }
   }
+  const water = mergeActivityTotal(local.water, remote.water, local.waterUpdatedAt, remote.waterUpdatedAt);
+  const steps = mergeActivityTotal(local.steps, remote.steps, local.stepsUpdatedAt, remote.stepsUpdatedAt);
+  writeActivityFields(out, water, steps);
+  if (water.conflict) recordFieldConflict(conflicts, "history", out.date, out.date, water.resolution, { water: water.dropped }, now);
+  if (steps.conflict) recordFieldConflict(conflicts, "history", out.date, out.date, steps.resolution, { steps: steps.dropped }, now);
   out.updatedAt = chooseUpdatedAt(localAt, remoteAt, now, newerSide(localAt, remoteAt));
   return out;
 }
@@ -441,19 +516,23 @@ function mergeDayRecords(localRec, remoteRec, conflicts, tombstones, now) {
   const remoteAt = (remoteRec && remoteRec.updatedAt) || remoteDay.updatedAt;
   const foods = mergeFoodLists(localDay.foods, remoteDay.foods, date, conflicts, tombstones, now);
   const weight = mergeScalar(localDay.weight, remoteDay.weight, localAt, remoteAt, "local");
-  const water = mergeScalar(localDay.water, remoteDay.water, localAt, remoteAt, "max");
-  const steps = mergeScalar(localDay.steps, remoteDay.steps, localAt, remoteAt, "max");
+  const water = mergeActivityTotal(localDay.water, remoteDay.water, localDay.waterUpdatedAt, remoteDay.waterUpdatedAt);
+  const steps = mergeActivityTotal(localDay.steps, remoteDay.steps, localDay.stepsUpdatedAt, remoteDay.stepsUpdatedAt);
   const locked = mergeScalar(!!localDay.locked, !!remoteDay.locked, localAt, remoteAt, "or");
   if (weight.conflict) recordFieldConflict(conflicts, "days", date, date, weight.resolution, { weight: weight.dropped }, now);
+  if (water.conflict) recordFieldConflict(conflicts, "days", date, date, water.resolution, { water: water.dropped }, now);
+  if (steps.conflict) recordFieldConflict(conflicts, "days", date, date, steps.resolution, { steps: steps.dropped }, now);
   const workout = mergeWorkout(localDay.workout, remoteDay.workout, localAt, remoteAt, conflicts, date, tombstones, now);
   const day = {
     foods,
     weight: weight.value == null ? null : weight.value,
-    water: Number(water.value) || 0,
+    water: water.value == null ? 0 : water.value,
     steps: steps.value == null ? null : steps.value,
     workout,
     locked: !!locked.value,
   };
+  if (water.at) day.waterUpdatedAt = water.at;
+  if (steps.at) day.stepsUpdatedAt = steps.at;
   return {
     date,
     updatedAt: chooseUpdatedAt(localAt, remoteAt, now, newerSide(localAt, remoteAt)),
@@ -494,7 +573,16 @@ function enforceWorkoutTombstones(days, history, tombstones) {
   }
 }
 
-function raiseHistoryFromFoods(history, days) {
+function reconcileActivity(row, rec, conflicts, now) {
+  const water = mergeActivityTotal(row.water, rec.day.water, row.waterUpdatedAt, rec.day.waterUpdatedAt);
+  const steps = mergeActivityTotal(row.steps, rec.day.steps, row.stepsUpdatedAt, rec.day.stepsUpdatedAt);
+  if (water.conflict) recordFieldConflict(conflicts, "history", row.date, row.date, water.resolution, { water: water.dropped }, now);
+  if (steps.conflict) recordFieldConflict(conflicts, "history", row.date, row.date, steps.resolution, { steps: steps.dropped }, now);
+  writeActivityFields(row, water, steps);
+  writeActivityFields(rec.day, water, steps);
+}
+
+function raiseHistoryFromFoods(history, days, conflicts, now) {
   const byDate = new Map(history.map((entry) => [entry.date, entry]));
   for (const rec of days) {
     if (!rec || !rec.date || !rec.day) continue;
@@ -526,10 +614,7 @@ function raiseHistoryFromFoods(history, days) {
     }
     if (row.weight == null && rec.day.weight != null) row.weight = rec.day.weight;
     if (rec.day.weight == null && row.weight != null) rec.day.weight = row.weight;
-    if ((row.water || 0) < (rec.day.water || 0)) row.water = rec.day.water;
-    if ((rec.day.water || 0) < (row.water || 0)) rec.day.water = row.water || 0;
-    if (row.steps == null && rec.day.steps != null) row.steps = rec.day.steps;
-    if (rec.day.steps == null && row.steps != null) rec.day.steps = row.steps;
+    reconcileActivity(row, rec, conflicts, now);
     if (rec.day.workout && rec.day.workout.done) row.workoutDone = true;
     if (row.workoutDone && !rec.day.workout) {
       rec.day.workout = { done: true, type: "Strength", duration: 0 };
@@ -662,7 +747,7 @@ export function mergeDocuments(localRaw, remoteRaw, options = {}) {
     const foods = mergeFoodLists((rec.day && rec.day.foods) || [], [], rec.date, conflicts, deleted, now);
     return { ...rec, day: { ...(rec.day || blankDay()), foods } };
   });
-  history = raiseHistoryFromFoods(history, days);
+  history = raiseHistoryFromFoods(history, days, conflicts, now);
   enforceWorkoutTombstones(days, history, deleted);
   const applied = applyActivityCredits({
     days,
@@ -1173,10 +1258,25 @@ function stripUpdatedAt(value) {
   if (!isObject(value)) return value;
   const out = {};
   for (const key of Object.keys(value)) {
-    if (key === "updatedAt") continue;
+    if (ACTIVITY_STAMP_KEYS.has(key)) continue;
     out[key] = stripUpdatedAt(value[key]);
   }
   return out;
+}
+
+function withActivityStamps(entry, prev, now) {
+  const next = { ...entry };
+  const fields = [["water", "waterUpdatedAt"], ["steps", "stepsUpdatedAt"]];
+  for (const [field, key] of fields) {
+    if (!prev) {
+      if (!entry[key]) delete next[key];
+      continue;
+    }
+    if (!sameValue(entry[field], prev[field])) next[key] = entry[key] || now;
+    else if (entry[key] || prev[key]) next[key] = entry[key] || prev[key];
+    else delete next[key];
+  }
+  return next;
 }
 
 function stampEntries(localEntries, previousEntries, keyFn, now) {
@@ -1198,14 +1298,18 @@ export function stampLocalChanges(localRaw, lastMergedRaw, now) {
   if (!lastMergedRaw) return local;
   const prev = foldToday(emptyDocument(lastMergedRaw));
   const folded = foldToday(local);
-  folded.history = stampEntries(folded.history, prev.history, keptKey(dateKey), now);
+  folded.history = stampEntries(folded.history, prev.history, keptKey(dateKey), now).map((row) => {
+    const prevRow = (prev.history || []).find((item) => item && item.date === row.date);
+    return withActivityStamps(row, prevRow || null, now);
+  });
   folded.recipes = stampEntries(folded.recipes, prev.recipes, keptKey(recipeKey), now);
   folded.bodyComp = stampEntries(folded.bodyComp, prev.bodyComp, keptKey(dateKey), now);
   folded.measurements = stampEntries(folded.measurements, prev.measurements, keptKey(dateKey), now);
   folded.days = stampEntries(folded.days, prev.days, keptKey(dateKey), now).map((rec) => {
     const prevRec = (prev.days || []).find((item) => item.date === rec.date);
-    const prevFoods = prevRec && prevRec.day ? prevRec.day.foods : [];
-    const day = rec.day || blankDay();
+    const prevDay = prevRec && prevRec.day ? prevRec.day : null;
+    const prevFoods = prevDay ? prevDay.foods : [];
+    const day = withActivityStamps(rec.day || blankDay(), prevDay, now);
     return {
       ...rec,
       day: {
