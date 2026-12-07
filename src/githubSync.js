@@ -53,6 +53,7 @@ let clock = () => new Date();
 let debounceMs = DEFAULT_DEBOUNCE_MS;
 let payloadGetter = null;
 let mergeApplier = null;
+let beforeSync = null;
 let safetyBackupHandler = null;
 let timer = null;
 let running = null;
@@ -68,6 +69,7 @@ export function setSyncDebounceMs(ms) { debounceMs = ms; }
 
 export function registerPayloadGetter(fn) { payloadGetter = fn; }
 export function registerMergeApplier(fn) { mergeApplier = fn; }
+export function registerBeforeSync(fn) { beforeSync = fn; }
 export function registerSafetyBackupHandler(fn) { safetyBackupHandler = fn; }
 
 export function resetSyncState() {
@@ -77,6 +79,7 @@ export function resetSyncState() {
   running = null;
   payloadGetter = null;
   mergeApplier = null;
+  beforeSync = null;
   safetyBackupHandler = null;
   onlineOverride = null;
   locationOverride = null;
@@ -89,15 +92,24 @@ export function resetSyncState() {
 }
 
 function defaultConflictDelay() {
-  return typeof window === "undefined" ? 0 : 200;
+  return typeof window === "undefined" ? 0 : 500;
 }
 
 let conflictDelayMs = defaultConflictDelay();
 
 export function setSyncConflictDelay(ms) { conflictDelayMs = ms; }
 
-function waitForGitHub(attempt) {
-  const ms = conflictDelayMs * attempt;
+function waitForGitHub(attempt, retryAfter) {
+  let ms = 0;
+  if (retryAfter != null && retryAfter !== "") {
+    const seconds = Number(retryAfter);
+    if (Number.isFinite(seconds)) ms = Math.min(Math.max(seconds, 0) * 1000, 20000);
+    else {
+      const when = Date.parse(retryAfter);
+      if (Number.isFinite(when)) ms = Math.min(Math.max(0, when - clock().getTime()), 20000);
+    }
+  }
+  if (!ms && conflictDelayMs) ms = Math.min(conflictDelayMs * 2 ** Math.max(0, attempt - 1), 8000);
   if (!ms) return Promise.resolve();
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -255,10 +267,14 @@ function saveSyncReport(report, startedAtMs) {
   }));
 }
 
+function retryableCode(code) {
+  return code === "network" || code === "conflict" || code === "offline" || code === "rate_limit";
+}
+
 function stepProblem(step, err) {
   const named = (err && err.step) || step || "Sync";
   const code = err && err.code;
-  if (code === "network" || code === "conflict" || code === "offline") return `${named} failed`;
+  if (retryableCode(code)) return `${named} failed`;
   const message = String((err && err.message) || "Sync failed");
   return message.length > 80 ? `${message.slice(0, 77)}...` : message;
 }
@@ -537,18 +553,41 @@ async function githubOnce(path, { method = "GET", token, query, body } = {}) {
   if (text) {
     try { data = JSON.parse(text); } catch { data = { message: text.slice(0, 180) }; }
   }
-  return { ok: res.ok, status: res.status, data };
+  let retryAfter = null;
+  let rateRemaining = null;
+  try {
+    if (res.headers && typeof res.headers.get === "function") {
+      retryAfter = res.headers.get("retry-after");
+      rateRemaining = res.headers.get("x-ratelimit-remaining");
+    }
+  } catch { /* a mock response may not have headers */ }
+  return { ok: res.ok, status: res.status, data, retryAfter, rateRemaining };
+}
+
+function isRateLimited(res) {
+  if (!res) return false;
+  if (res.status === 429) return true;
+  const msg = String((res.data && res.data.message) || "");
+  return res.status === 403 && /rate limit/i.test(msg);
+}
+
+function isConflictStatus(res) {
+  return !!res && (res.status === 409 || res.status === 422 || res.status === 503);
 }
 
 async function github(path, options = {}) {
   const method = options.method || "GET";
-  const attempts = method === "GET" ? 4 : 1;
+  // Reads are retried when GitHub is mid-commit. Writes are retried here only
+  // for a rate limit; a 409 on a write is handled by the caller so it can
+  // re-read and merge instead of uploading over the other commit.
+  const attempts = method === "GET" ? 6 : 4;
   let last = null;
   for (let attempt = 1; attempt <= attempts; attempt++) {
     last = await githubOnce(path, options);
-    const busy = method === "GET" && last && (last.status === 409 || last.status === 422);
-    if (!busy || attempt === attempts) return last;
-    await waitForGitHub(attempt);
+    const rateLimited = isRateLimited(last);
+    const busyRead = method === "GET" && isConflictStatus(last);
+    if (!(rateLimited || busyRead) || attempt === attempts) return last;
+    await waitForGitHub(attempt, rateLimited ? last.retryAfter : null);
   }
   return last;
 }
@@ -571,6 +610,7 @@ function friendlyMessage(code, raw) {
   if (code === "forbidden") return "The token isn't allowed to write files. On GitHub, edit the token, choose only the private data repo, and set Contents to Read and write.";
   if (code === "not_found") return "That repo or branch doesn't exist, or this token can't see it. Check owner/name, and that the token is limited to the private repo.";
   if (code === "conflict") return "GitHub was mid-update. Your phone's copy is kept and sync will try again.";
+  if (code === "rate_limit") return "GitHub is limiting sync for a moment. Your data is still on this phone and sync will try again.";
   if (code === "network") return "Couldn't reach GitHub. Your data is still on this phone and will sync when the connection is back.";
   return "Sync didn't finish. Your data is still on this phone.";
 }
@@ -579,10 +619,11 @@ function httpError(res) {
   const raw = res.data && res.data.message ? res.data.message : "";
   let code = "network";
   if (/repository is empty/i.test(raw)) code = "not_found";
+  else if (isRateLimited(res)) code = "rate_limit";
   else if (res.status === 401) code = "auth";
   else if (res.status === 403) code = "forbidden";
   else if (res.status === 404) code = "not_found";
-  else if (res.status === 409 || res.status === 422) code = "conflict";
+  else if (res.status === 409 || res.status === 422 || res.status === 503) code = "conflict";
   const error = new Error(friendlyMessage(code, raw));
   error.code = code;
   error.status = res.status;
@@ -665,7 +706,7 @@ async function putFile(cfg, path, text, message, options = {}) {
   let sha = options.knownSha ? (options.sha || null) : await getFileSha(cfg, path);
   if (sha && createOnly) return { skipped: true };
   let last = null;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < 6; attempt++) {
     const body = { message, content: utf8ToBase64(text), branch };
     if (sha) body.sha = sha;
     last = await github(`/repos/${owner}/${name}/contents/${encodeRepoPath(path)}`, {
@@ -674,9 +715,10 @@ async function putFile(cfg, path, text, message, options = {}) {
       body,
     });
     if (last.ok) return { skipped: false };
-    if ((last.status === 409 || last.status === 422) && options.singleAttempt) throw httpError(last);
-    if (last.status === 409 || last.status === 422) {
-      await waitForGitHub(attempt + 1);
+    const busy = isConflictStatus(last) || isRateLimited(last);
+    if (busy && options.singleAttempt) throw httpError(last);
+    if (busy) {
+      await waitForGitHub(attempt + 1, isRateLimited(last) ? last.retryAfter : null);
       const fresh = await getFileSha(cfg, path);
       if (createOnly && fresh) return { skipped: true };
       if (fresh && fresh !== sha) {
@@ -687,7 +729,7 @@ async function putFile(cfg, path, text, message, options = {}) {
         sha = null;
         continue;
       }
-      if (attempt < 2) continue;
+      if (attempt < 5) continue;
     }
     throw httpError(last);
   }
@@ -736,6 +778,15 @@ function localDocumentFromPayload(payload, now) {
   uploaded.deleted = dedupeTombs([...(uploaded.deleted || []), ...loadTombstones()]);
   uploaded.applied = dedupeApplied([...(uploaded.applied || []), ...loadApplied()]);
   return stampLocalChanges(uploaded, loadLastMerged(), now);
+}
+
+async function readLocalDocument(now) {
+  if (beforeSync) {
+    try { await beforeSync(); } catch { /* a flush problem must not drop the sync */ }
+  }
+  const payload = payloadGetter ? payloadGetter() : null;
+  if (!payload) return null;
+  return localDocumentFromPayload(payload, now);
 }
 
 async function readContentFile(cfg, path) {
@@ -912,8 +963,8 @@ async function runSyncBody() {
   if (!cfg.token) {
     return { ok: false, skipped: true, message: "Add a token in Settings → Sync to turn sync on." };
   }
-  const payload = payloadGetter ? payloadGetter() : null;
-  if (!payload) {
+  let localDoc = await readLocalDocument(clock().toISOString());
+  if (!localDoc) {
     return { ok: false, skipped: true, message: "Nothing to sync yet." };
   }
   if (!isOnline()) {
@@ -932,7 +983,7 @@ async function runSyncBody() {
     const gate = await assertPrivateRepo(cfg);
     if (!gate.ok) {
       const refused = gate.code === "public_repo" || gate.code === "blocked_repo";
-      const retry = !refused && (gate.code === "network");
+      const retry = !refused && (gate.code === "network" || gate.code === "conflict" || gate.code === "rate_limit");
       const status = emit({
         state: retry ? "pending" : "error",
         pending: retry,
@@ -943,7 +994,7 @@ async function runSyncBody() {
       return { ok: false, refused, pending: retry, message: status.message };
     }
     const now = clock().toISOString();
-    const localDoc = localDocumentFromPayload(payload, now);
+    localDoc = await readLocalDocument(now) || localDoc;
     const localText = exportText(localDoc, cfg.token);
     const backedUp = await ensureLocalSafetyBackup(localText);
     if (!backedUp) {
@@ -960,7 +1011,10 @@ async function runSyncBody() {
     let remote;
     try {
       remote = await readContentFile(cfg, LATEST_PATH);
-    } catch {
+    } catch (err) {
+      // A busy or rate-limited read means the file is there. Uploading this
+      // phone's copy on its own would replace rows the other side just wrote.
+      if (err && (err.code === "conflict" || err.code === "rate_limit")) throw err;
       return await uploadOneWay(cfg, localText);
     }
     if (remote.unparsed) return await uploadOneWay(cfg, localText);
@@ -996,6 +1050,12 @@ async function runSyncBody() {
       return { ok: false, message: status.message };
     }
     await ensureRemoteSnapshot(cfg, localText);
+    const refreshed = await readLocalDocument(clock().toISOString());
+    if (refreshed && dataSignature(refreshed) !== dataSignature(localDoc)) {
+      localDoc = refreshed;
+      built = composeMerge(localDoc, remote.missing ? {} : (remote.doc || {}), inboxFiles, clock().toISOString());
+      saveApplied(built.document.applied || []);
+    }
     const apply = async (document, settingsPatch) => {
       if (!mergeApplier) return;
       if (dataSignature(localDoc) === dataSignature(document) && Object.keys(settingsPatch || {}).length === 0) return;
@@ -1007,16 +1067,17 @@ async function runSyncBody() {
     let document = built.document;
     let accepted = built.accepted;
     inboxAccepted = accepted;
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 6; attempt++) {
       const text = exportText(document, cfg.token);
       try {
         await putFile(cfg, LATEST_PATH, text, "Sync latest Macro Console data", { knownSha: true, sha, singleAttempt: true });
         break;
       } catch (err) {
-        if (err.code !== "conflict") throw err;
+        if (err.code !== "conflict" && err.code !== "rate_limit") throw err;
+        await waitForGitHub(attempt + 1);
         const fresh = await readContentFile(cfg, LATEST_PATH);
         if (!fresh.unparsed && !fresh.missing && fresh.doc && sameUploadedPayload(document, fresh.doc)) break;
-        if (attempt === 2 || fresh.unparsed || fresh.missing) throw err;
+        if (attempt === 5 || fresh.unparsed || fresh.missing) throw err;
         built = composeMerge(localDoc, fresh.doc, inboxFiles, clock().toISOString());
         document = built.document;
         accepted = built.accepted;
@@ -1052,7 +1113,7 @@ async function runSyncBody() {
       imported: summarizeInboxFiles(inboxAccepted),
     }, startedAtMs);
     const code = err.code || "network";
-    const retry = code === "network" || code === "conflict" || code === "offline";
+    const retry = retryableCode(code);
     const status = emit({
       state: retry ? "pending" : "error",
       pending: retry,
@@ -1086,8 +1147,9 @@ export function syncIndicator(report, status) {
   const waiting = state === "pending" || (status && status.pending && state !== "error");
   if (state === "syncing") return { tone: "pending", text: "Syncing…" };
   if (waiting) {
-    const offline = status && status.code === "offline" && status.message;
-    return { tone: "pending", text: offline || "Sync waiting to retry" };
+    if (status && status.code === "offline" && status.message) return { tone: "pending", text: status.message };
+    if (status && status.code === "pending") return { tone: "pending", text: (status && status.message) || "Waiting to sync" };
+    return { tone: "pending", text: "Sync waiting to retry" };
   }
   if (state === "error") {
     return { tone: "error", text: (status && status.message) || (report && report.problem) || "Sync failed" };
@@ -1108,11 +1170,14 @@ export function scheduleSync() {
   if (timer) clearTimeout(timer);
   const prev = loadSyncStatus();
   if (prev.state !== "syncing") {
+    const retrying = prev.code === "conflict" || prev.code === "network" || prev.code === "rate_limit" || prev.code === "offline";
     emit({
       state: "pending",
       pending: true,
-      code: prev.code === "offline" ? "offline" : "pending",
-      message: prev.code === "offline" && prev.message ? prev.message : "Sync waiting to retry",
+      code: prev.code === "offline" ? "offline" : (retrying ? prev.code : "pending"),
+      message: prev.code === "offline" && prev.message
+        ? prev.message
+        : (retrying ? "Sync waiting to retry" : "Waiting to sync"),
       lastSyncedAt: prev.lastSyncedAt,
     });
   }

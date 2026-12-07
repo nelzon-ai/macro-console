@@ -12,6 +12,7 @@ import {
   setSyncClock,
   setSyncDebounceMs,
   registerPayloadGetter,
+  registerBeforeSync,
   saveSyncConfig,
   loadSyncConfig,
   clearSyncToken,
@@ -679,6 +680,105 @@ test("an older failure cannot replace a success that already finished", async ()
   assert.equal(shouldReplaceSyncReport(older, failure, Date.parse("2026-11-01T18:11:10.000Z")), false);
   assert.equal(shouldReplaceSyncReport(older, failure, Date.parse("2026-11-01T18:13:00.000Z")), true);
   assert.equal(shouldReplaceSyncReport(older, { ok: true, partial: false }, Date.parse("2026-11-01T18:11:10.000Z")), true);
+});
+
+test("a busy read of latest.json is merged instead of replaced", async () => {
+  setup();
+  let gets = 0;
+  const remote = {
+    history: [{ date: "2026-01-02", calories: 80, protein: 1, carbs: 1, fat: 1, fiber: 1, weight: 140, water: 900, steps: 2000, workoutDone: false }],
+    days: [{ date: "2026-01-02", updatedAt: "2026-01-02T08:00:00.000Z", day: { foods: [], weight: 140, water: 900, steps: 2000, workout: null, locked: false } }],
+  };
+  const { calls } = installHappyFetch({
+    latestSha: "remote-sha",
+    latestText: `${JSON.stringify(remote)}\n`,
+    onGet(path) {
+      if (path !== LATEST_PATH) return null;
+      gets += 1;
+      if (gets < 3) return json(409, { message: "Conflict" });
+      return null;
+    },
+  });
+  const result = await syncNow();
+  assert.equal(result.ok, true);
+  assert.ok(gets >= 3);
+  const latest = calls.find((call) => call.method === "PUT" && call.url.includes("data/latest.json"));
+  const decoded = JSON.parse(base64ToUtf8(latest.body.content));
+  assert.equal(decoded.history.some((row) => row.date === "2026-01-02" && row.water === 900 && row.steps === 2000), true);
+  assert.equal(decoded.history.some((row) => row.date === "2026-10-23"), true);
+  assert.equal(decoded.days.some((rec) => rec.date === "2026-01-02" && rec.day.water === 900), true);
+});
+
+test("a rate limit is retried and is not treated as a bad token", async () => {
+  setup();
+  let puts = 0;
+  installHappyFetch({
+    onPut(call) {
+      if (!call.url.includes("data/latest.json")) return null;
+      puts += 1;
+      if (puts === 1) return json(403, { message: "You have exceeded a secondary rate limit. Please wait a few minutes before you try again." });
+      return null;
+    },
+  });
+  const result = await syncNow();
+  assert.equal(result.ok, true);
+  assert.equal(loadSyncStatus().pending, false);
+  assert.equal(String(result.message).toLowerCase().includes("token"), false);
+  assert.ok(puts >= 2);
+});
+
+test("a permission failure is not left waiting to retry", async () => {
+  setup();
+  setSyncFetch(async () => json(403, { message: "Resource not accessible by integration" }));
+  const result = await syncNow();
+  assert.equal(result.ok, false);
+  assert.equal(result.pending, false);
+  assert.match(result.message, /isn't allowed|not allowed|token/i);
+});
+
+test("water edited while sync is in flight is the total that gets uploaded", async () => {
+  setup();
+  let reads = 0;
+  registerPayloadGetter(() => {
+    reads += 1;
+    const water = reads < 3 ? 500 : 800;
+    const day = { foods: [], weight: null, water, steps: 1000, workout: null, locked: false };
+    return {
+      ...samplePayload(),
+      history: [{ date: "2026-10-24", calories: 10, protein: 1, carbs: 1, fat: 1, fiber: 1, weight: null, water, steps: 1000, workoutDone: false }],
+      today: { date: "2026-10-24", day },
+      days: [{ date: "2026-10-24", day }],
+    };
+  });
+  const { calls } = installHappyFetch({ latestSha: "remote-sha", latestText: "{}\n" });
+  const result = await syncNow();
+  assert.equal(result.ok, true);
+  const latest = calls.find((call) => call.method === "PUT" && call.url.includes("data/latest.json"));
+  const decoded = JSON.parse(base64ToUtf8(latest.body.content));
+  assert.equal(decoded.days.find((rec) => rec.date === "2026-10-24").day.water, 800);
+  assert.equal(decoded.history.find((row) => row.date === "2026-10-24").water, 800);
+  assert.equal(decoded.history.find((row) => row.date === "2026-10-24").steps, 1000);
+});
+
+test("a flush registered before sync runs before the backup is read", async () => {
+  setup();
+  let water = 400;
+  registerBeforeSync(() => { water = 650; });
+  registerPayloadGetter(() => {
+    const day = { foods: [], weight: null, water, steps: 3000, workout: null, locked: false };
+    return {
+      ...samplePayload(),
+      history: [{ date: "2026-10-24", calories: 10, protein: 1, carbs: 1, fat: 1, fiber: 1, weight: null, water, steps: 3000, workoutDone: false }],
+      today: { date: "2026-10-24", day },
+      days: [{ date: "2026-10-24", day }],
+    };
+  });
+  const { calls } = installHappyFetch();
+  assert.equal((await syncNow()).ok, true);
+  const latest = calls.find((call) => call.method === "PUT" && call.url.includes("data/latest.json"));
+  const decoded = JSON.parse(base64ToUtf8(latest.body.content));
+  assert.equal(decoded.today.day.water, 650);
+  assert.equal(decoded.today.day.steps, 3000);
 });
 
 test("weekly backup is written at most once every 7 days and never deleted", async () => {

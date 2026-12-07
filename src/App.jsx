@@ -10,7 +10,7 @@ import {
 } from "lucide-react";
 import {
   DEFAULT_REPO, DEFAULT_BRANCH, loadSyncConfig, loadSyncStatus, saveSyncConfig, clearSyncToken,
-  registerPayloadGetter, subscribeSyncStatus, scheduleSync, syncNow, syncIndicator, testConnection, installSyncRetries,
+  registerPayloadGetter, registerBeforeSync, subscribeSyncStatus, scheduleSync, syncNow, syncIndicator, testConnection, installSyncRetries,
   registerMergeApplier, registerSafetyBackupHandler, recordTombstone, forgetTombstone, loadPreTwoWayBackup,
   loadSyncReport,
   loadLastWeeklyBackupDate,
@@ -469,11 +469,14 @@ function sumMacros(foods) {
 }
 function buildSummary(ds, day) {
   const sum = sumMacros(day.foods || []);
-  return {
+  const summary = {
     date: ds, calories: sum.calories, protein: sum.protein, carbs: sum.carbs, fat: sum.fat, fiber: sum.fiber,
     weight: day.weight ?? null, water: day.water || 0, steps: day.steps ?? null,
     workoutDone: !!(day.workout && day.workout.done),
   };
+  if (day.waterUpdatedAt) summary.waterUpdatedAt = day.waterUpdatedAt;
+  if (day.stepsUpdatedAt) summary.stepsUpdatedAt = day.stepsUpdatedAt;
+  return summary;
 }
 function lastKnownWeight(history) {
   for (let i = history.length - 1; i >= 0; i--) {
@@ -1189,12 +1192,17 @@ export default function MacroConsole() {
   const sessionModeTouched = useRef(false);
   const logContextFromRef = useRef(0);
   const syncPayloadRef = useRef(null);
+  const beforeSyncRef = useRef(async () => {});
   const dateStrRef = useRef(dateStr);
   const daysRef = useRef([]);
   const applyMergedRef = useRef(async () => {});
   const safetyBackupRef = useRef(async () => false);
 
+  const syncSuppressRef = useRef(0);
+  const persistTailRef = useRef(Promise.resolve());
+
   function queueCloudSync() {
+    if (syncSuppressRef.current > 0) return;
     scheduleSync();
   }
 
@@ -1236,6 +1244,7 @@ export default function MacroConsole() {
   useEffect(() => {
     registerPayloadGetter(() => (syncPayloadRef.current ? syncPayloadRef.current() : null));
     registerMergeApplier((merged, extra) => applyMergedRef.current(merged, extra));
+    registerBeforeSync(() => (beforeSyncRef.current ? beforeSyncRef.current() : null));
     registerSafetyBackupHandler((info) => safetyBackupRef.current(info));
     const unsubscribe = subscribeSyncStatus((status) => {
       setSyncStatus(status);
@@ -1457,7 +1466,13 @@ export default function MacroConsole() {
     if (targetDate === todayStr()) await bumpStreakIfNeeded(newDay);
   }
 
-  async function persist(newDay, targetDate = dateStr) {
+  function persist(newDay, targetDate = dateStr) {
+    const job = persistTailRef.current.then(() => saveDayWithRetry(newDay, targetDate), () => saveDayWithRetry(newDay, targetDate));
+    persistTailRef.current = job.then(() => {}, () => {});
+    return job;
+  }
+
+  async function saveDayWithRetry(newDay, targetDate) {
     const delays = [500, 1200, 2400];
     for (let attempt = 0; attempt <= delays.length; attempt++) {
       try {
@@ -1476,6 +1491,7 @@ export default function MacroConsole() {
         await new Promise((r) => setTimeout(r, delays[attempt]));
       }
     }
+    return false;
   }
 
   function backgroundRetry(newDay, targetDate, delays) {
@@ -1751,6 +1767,17 @@ export default function MacroConsole() {
   }
   flushDaySaveRef.current = flushDaySave;
 
+  async function flushBeforeSync() {
+    syncSuppressRef.current += 1;
+    try {
+      flushDaySave();
+      await persistTailRef.current;
+    } finally {
+      syncSuppressRef.current -= 1;
+    }
+  }
+  beforeSyncRef.current = flushBeforeSync;
+
   useEffect(() => {
     const flush = () => { flushDaySaveRef.current(); };
     window.addEventListener("pagehide", flush);
@@ -1783,11 +1810,13 @@ export default function MacroConsole() {
   }
 
   function addWater(ml) {
-    patchDay((d) => ({ ...d, water: Math.max(0, (d.water || 0) + ml) }));
+    const waterUpdatedAt = new Date().toISOString();
+    patchDay((d) => ({ ...d, water: Math.max(0, (d.water || 0) + ml), waterUpdatedAt }));
     showToast(`${ml > 0 ? "+" : ""}${ml}ml water${!isToday ? ` (${shortDate(dateStr)})` : ""}`);
   }
   function addSteps(n) {
-    patchDay((d) => ({ ...d, steps: Math.max(0, (d.steps || 0) + n) }));
+    const stepsUpdatedAt = new Date().toISOString();
+    patchDay((d) => ({ ...d, steps: Math.max(0, (d.steps || 0) + n), stepsUpdatedAt }));
     showToast(`${n > 0 ? "+" : ""}${n.toLocaleString()} steps${!isToday ? ` (${shortDate(dateStr)})` : ""}`);
   }
 
@@ -2843,19 +2872,26 @@ export default function MacroConsole() {
       setMeasurements(merged.measurements);
       writes.push(window.storage.set("measurements", JSON.stringify(merged.measurements), false));
     }
+    const pendingDay = pendingPatchDay.current;
+    const pendingDate = pendingDay ? dateStrRef.current : "";
     if (merged && Array.isArray(merged.days)) {
       daysRef.current = merged.days.map((rec) => ({
         date: rec.date,
         updatedAt: rec.updatedAt || null,
         day: rec.day,
       }));
+      if (pendingDay && pendingDate) {
+        const rest = daysRef.current.filter((rec) => rec && rec.date !== pendingDate);
+        daysRef.current = [...rest, { date: pendingDate, updatedAt: pendingDay.waterUpdatedAt || pendingDay.stepsUpdatedAt || null, day: pendingDay }];
+      }
       writes.push(window.storage.set("syncDays", JSON.stringify(daysRef.current), false));
       merged.days.forEach((rec) => {
         if (!rec || !rec.date || !rec.day) return;
+        if (pendingDay && rec.date === pendingDate) return;
         writes.push(window.storage.set(`day:${rec.date}`, JSON.stringify(rec.day), false));
       });
       const viewed = merged.days.find((rec) => rec && rec.date === dateStrRef.current && rec.day);
-      if (viewed) setDayData(viewed.day);
+      if (viewed && !(pendingDay && viewed.date === pendingDate)) setDayData(viewed.day);
     }
     if (merged && Array.isArray(merged.workoutPlanBackups)) {
       setWorkoutPlanBackups(merged.workoutPlanBackups);
@@ -3306,7 +3342,30 @@ export default function MacroConsole() {
     setQuickLogOpen(true);
   }
 
-  syncPayloadRef.current = () => JSON.parse(buildFullBackup());
+  syncPayloadRef.current = () => {
+    const date = dateStrRef.current;
+    const pending = pendingPatchDay.current;
+    const stored = (daysRef.current || []).find((rec) => rec && rec.date === date);
+    const day = pending || (stored && stored.day) || dayData;
+    return {
+      exportedAt: new Date().toISOString(),
+      targets,
+      meta: metaRef.current || meta,
+      history: historyRef.current || history,
+      recipes,
+      bodyComp,
+      measurements,
+      milestones,
+      mealTypes,
+      supplementGroups,
+      supplementRules,
+      workoutDays,
+      weeklyWorkoutTarget,
+      workoutPlanBackups,
+      today: { date, day },
+      days: daysRef.current || [],
+    };
+  };
   applyMergedRef.current = applyMergedBackup;
   safetyBackupRef.current = async ({ text }) => {
     let saved = false;
@@ -5189,7 +5248,7 @@ export default function MacroConsole() {
               )}
               {syncStatus.lastSyncedAt && (
                 <div className="font-mono mb-3" style={{ color: palette.textFaint, fontSize: 11 }}>
-                  Last synced {formatSyncTime(syncStatus.lastSyncedAt)}{syncStatus.pending ? " · waiting to retry" : ""}
+                  Last synced {formatSyncTime(syncStatus.lastSyncedAt)}{syncStatus.pending && syncStatus.code !== "pending" && syncStatus.code !== "syncing" ? " · waiting to retry" : ""}
                 </div>
               )}
               <div className="font-mono mb-3" style={{ color: palette.textFaint, fontSize: 11 }}>

@@ -352,6 +352,85 @@ test("a saved water credit is added only if the earlier total is still showing",
   assert.equal(again.document.days[0].day.foods[0].id, "food-1");
 });
 
+test("a later meal does not replace water or steps, and the two copies stay on the higher total", () => {
+  const local = base({
+    history: [historyRow("2026-01-08", { calories: 100, water: 1500, steps: 8000, weight: 150, updatedAt: EARLIER })],
+    days: [day("2026-01-08", [food("food-1", "Example oats", 100, EARLIER)], { water: 1500, steps: 8000, weight: 150, updatedAt: EARLIER })],
+  });
+  const remote = base({
+    history: [historyRow("2026-01-08", { calories: 180, water: 0, steps: null, weight: 151, updatedAt: LATER })],
+    days: [day("2026-01-08", [food("food-2", "Example stew", 80, LATER)], { water: 0, steps: null, weight: 151, updatedAt: LATER })],
+  });
+  const { document } = mergeDocuments(local, remote, { now: NOW });
+  const rec = document.days.find((item) => item.date === "2026-01-08");
+  const row = document.history.find((item) => item.date === "2026-01-08");
+  assert.equal(rec.day.water, 1500);
+  assert.equal(rec.day.steps, 8000);
+  assert.equal(row.water, 1500);
+  assert.equal(row.steps, 8000);
+  assert.equal(row.weight, 151);
+  assert.equal(rec.day.foods.length, 2);
+  assert.equal(document.recipes.length, 0);
+});
+
+test("day and history water and steps meet on the higher total", () => {
+  const local = base({
+    history: [historyRow("2026-12-06", { calories: 100, water: 2000, steps: 6300 })],
+    days: [day("2026-12-06", [food("food-1", "Example oats", 100)], { water: 2750, steps: 7300 })],
+  });
+  const { document } = mergeDocuments(local, local, { now: NOW });
+  assert.equal(document.days[0].day.water, 2750);
+  assert.equal(document.days[0].day.steps, 7300);
+  assert.equal(document.history[0].water, 2750);
+  assert.equal(document.history[0].steps, 7300);
+  assert.equal(document.history[0].calories, 100);
+  assert.equal(document.days[0].day.foods[0].id, "food-1");
+});
+
+test("a newer water or steps edit can lower that total without touching the rest of the day", () => {
+  const localDay = day("2026-01-08", [food("food-1", "Example oats", 100, EARLIER)], { water: 500, steps: 1000, updatedAt: LATER });
+  localDay.day.waterUpdatedAt = LATER;
+  localDay.day.stepsUpdatedAt = LATER;
+  const localRow = historyRow("2026-01-08", { calories: 100, water: 500, steps: 1000, updatedAt: LATER });
+  localRow.waterUpdatedAt = LATER;
+  localRow.stepsUpdatedAt = LATER;
+  const remoteDay = day("2026-01-08", [food("food-1", "Example oats", 100, EARLIER)], { water: 1500, steps: 8000, updatedAt: EARLIER });
+  remoteDay.day.waterUpdatedAt = EARLIER;
+  remoteDay.day.stepsUpdatedAt = EARLIER;
+  const remoteRow = historyRow("2026-01-08", { calories: 100, water: 1500, steps: 8000, updatedAt: EARLIER });
+  remoteRow.waterUpdatedAt = EARLIER;
+  remoteRow.stepsUpdatedAt = EARLIER;
+  const { document } = mergeDocuments(
+    base({ history: [localRow], days: [localDay] }),
+    base({ history: [remoteRow], days: [remoteDay] }),
+    { now: NOW },
+  );
+  assert.equal(document.days[0].day.water, 500);
+  assert.equal(document.days[0].day.steps, 1000);
+  assert.equal(document.history[0].water, 500);
+  assert.equal(document.history[0].steps, 1000);
+  assert.equal(document.days[0].day.foods[0].calories, 100);
+  assert.equal(document.conflicts.some((item) => item.dropped && item.dropped.water === 1500), true);
+  assert.equal(document.conflicts.some((item) => item.dropped && item.dropped.steps === 8000), true);
+});
+
+test("an inbox food file keeps the phone's water and steps", () => {
+  const local = base({
+    history: [historyRow("2026-01-08", { calories: 100, water: 400, steps: 3000, weight: 150 })],
+    days: [day("2026-01-08", [food("food-1", "Example oats", 100, EARLIER)], { water: 400, steps: 3000, weight: 150, updatedAt: EARLIER })],
+  });
+  const merged = mergeWithInbox(local, local, [inboxFile("food.json", [
+    { type: "food", date: "2026-01-08", id: "food-2", name: "Example stew", calories: 80, protein: 4, carbs: 6, fat: 2, fiber: 1, updatedAt: LATER },
+  ])], LATER);
+  const rec = merged.document.days.find((item) => item.date === "2026-01-08");
+  assert.equal(rec.day.water, 400);
+  assert.equal(rec.day.steps, 3000);
+  assert.equal(rec.day.weight, 150);
+  assert.equal(rec.day.foods.length, 2);
+  assert.equal(merged.document.history[0].water, 400);
+  assert.equal(merged.document.history[0].steps, 3000);
+});
+
 test("a merge with no inbox leaves existing totals and rows unchanged", () => {
   const local = base({
     history: [historyRow("2026-01-08", { calories: 100, water: 400, steps: 3000, weight: 150 })],
