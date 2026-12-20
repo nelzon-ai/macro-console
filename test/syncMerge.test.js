@@ -515,7 +515,7 @@ test("workoutPlan replaces the saved plan, keeps the previous one, and does not 
   const fresh = once.document.workoutPlanBackups.find((item) => item.savedAt === NOW);
   assert.equal(fresh.workoutDays[0].exercises[0].startWeight, "20");
   assert.equal(fresh.workoutDays[0].exercises[0].sets, "3×8-12");
-  assert.equal(once.document.exerciseWeightLog, undefined);
+  assert.deepEqual(once.document.exerciseWeightLog, []);
   const twice = mergeWithInbox(once.document, once.document, [file], LATER);
   assert.equal(twice.document.workoutPlanBackups.length, 2);
   assert.equal(twice.document.workoutDays[0].exercises[0].startWeight, "25");

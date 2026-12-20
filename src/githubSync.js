@@ -376,6 +376,8 @@ export function payloadForUpload(source) {
     workoutDays: source && Array.isArray(source.workoutDays) ? source.workoutDays : [],
     weeklyWorkoutTarget: source && source.weeklyWorkoutTarget != null ? source.weeklyWorkoutTarget : null,
     workoutPlanBackups: source && Array.isArray(source.workoutPlanBackups) ? source.workoutPlanBackups : [],
+    exerciseWeightLog: source && Array.isArray(source.exerciseWeightLog) ? source.exerciseWeightLog : [],
+    photoIndex: source && Array.isArray(source.photoIndex) ? source.photoIndex : [],
     today: source ? source.today ?? null : null,
     days: source && Array.isArray(source.days) ? source.days : [],
     deleted: source && Array.isArray(source.deleted) ? source.deleted : [],
@@ -798,12 +800,29 @@ async function readContentFile(cfg, path) {
   });
   if (res.status === 404) return { missing: true, sha: null, doc: null, text: "" };
   if (!res.ok) throw httpError(res);
-  if (Array.isArray(res.data) || !res.data || res.data.content == null) {
+  if (Array.isArray(res.data) || !res.data) {
     const error = new Error("Couldn't read a file in the private repo. Nothing on this phone was changed.");
     error.code = "network";
     throw error;
   }
-  const text = base64ToUtf8(res.data.content);
+  let text = "";
+  const encoding = String(res.data.encoding || "");
+  const rawContent = res.data.content;
+  if ((rawContent == null || rawContent === "" || encoding === "none") && res.data.sha) {
+    const blob = await github(`/repos/${owner}/${name}/git/blobs/${encodeURIComponent(res.data.sha)}`, { token: cfg.token });
+    if (!blob.ok || !blob.data || blob.data.content == null) {
+      const error = new Error("Couldn't read a file in the private repo. Nothing on this phone was changed.");
+      error.code = "network";
+      throw error;
+    }
+    text = blob.data.encoding === "utf-8" ? String(blob.data.content) : base64ToUtf8(blob.data.content);
+  } else if (rawContent == null) {
+    const error = new Error("Couldn't read a file in the private repo. Nothing on this phone was changed.");
+    error.code = "network";
+    throw error;
+  } else {
+    text = encoding === "utf-8" ? String(rawContent) : base64ToUtf8(rawContent);
+  }
   try {
     const doc = JSON.parse(text);
     if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
@@ -1012,12 +1031,16 @@ async function runSyncBody() {
     try {
       remote = await readContentFile(cfg, LATEST_PATH);
     } catch (err) {
-      // A busy or rate-limited read means the file is there. Uploading this
-      // phone's copy on its own would replace rows the other side just wrote.
-      if (err && (err.code === "conflict" || err.code === "rate_limit")) throw err;
-      return await uploadOneWay(cfg, localText);
+      // If the latest file is already there, a failed read must not upload this
+      // phone's copy on its own. That would drop rows that exist only in the repo.
+      if (err && (err.code === "conflict" || err.code === "rate_limit" || err.code === "network")) throw err;
+      throw err;
     }
-    if (remote.unparsed) return await uploadOneWay(cfg, localText);
+    if (remote.unparsed) {
+      const error = new Error("The private backup could not be read, so nothing was overwritten. Sync will try again.");
+      error.code = "network";
+      throw error;
+    }
 
     let inboxFiles = [];
     try {
@@ -1026,7 +1049,7 @@ async function runSyncBody() {
     } catch (err) {
       if (!remote.missing) throw err;
       step = "Latest upload";
-      return await uploadOneWay(cfg, localText);
+      throw err;
     }
     step = "Latest upload";
 
