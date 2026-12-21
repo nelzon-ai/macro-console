@@ -36,6 +36,8 @@ export function emptyDocument(partial = {}) {
     workoutDays: Array.isArray(source.workoutDays) ? clone(source.workoutDays) : [],
     weeklyWorkoutTarget: source.weeklyWorkoutTarget != null ? source.weeklyWorkoutTarget : null,
     workoutPlanBackups: Array.isArray(source.workoutPlanBackups) ? clone(source.workoutPlanBackups) : [],
+    exerciseWeightLog: Array.isArray(source.exerciseWeightLog) ? clone(source.exerciseWeightLog) : [],
+    photoIndex: Array.isArray(source.photoIndex) ? clone(source.photoIndex) : [],
     today: isObject(source.today) ? clone(source.today) : null,
     days: Array.isArray(source.days) ? clone(source.days) : [],
     deleted: Array.isArray(source.deleted) ? clone(source.deleted) : [],
@@ -97,6 +99,20 @@ function recipeKey(recipe) {
   if (recipe.id) return `id:${String(recipe.id)}`;
   const name = String(recipe.name || "").trim().toLowerCase();
   return name ? `name:${name}` : "";
+}
+
+function exerciseLogKey(entry) {
+  if (!entry || typeof entry !== "object") return "";
+  if (entry.id) return `id:${String(entry.id)}`;
+  const date = dateKey(entry);
+  const name = String(entry.exercise || "").trim().toLowerCase();
+  if (!date || !name) return "";
+  return `set:${date}:${name}:${entry.setNumber || ""}:${entry.weight || ""}:${entry.reps || ""}`;
+}
+
+function photoKey(entry) {
+  if (!entry || typeof entry !== "object") return "";
+  return entry.id ? `id:${String(entry.id)}` : "";
 }
 
 function foodKey(food, date) {
@@ -781,6 +797,26 @@ export function mergeDocuments(localRaw, remoteRaw, options = {}) {
     workoutDays: clone(local.workoutDays),
     weeklyWorkoutTarget: local.weeklyWorkoutTarget,
     workoutPlanBackups: unionPlanBackups(local.workoutPlanBackups, remote.workoutPlanBackups),
+    exerciseWeightLog: mergeKeyedCollection(
+      local.exerciseWeightLog,
+      remote.exerciseWeightLog,
+      keptKey(exerciseLogKey),
+      (a, b) => mergeWholeEntry(a, b, conflicts, "exerciseWeightLog", exerciseLogKey(a), a.date || b.date, now),
+      "exerciseWeightLog",
+      conflicts,
+      deleted,
+      now,
+    ),
+    photoIndex: mergeKeyedCollection(
+      local.photoIndex,
+      remote.photoIndex,
+      keptKey(photoKey),
+      (a, b) => mergeWholeEntry(a, b, conflicts, "photoIndex", photoKey(a), a.date || b.date, now),
+      "photoIndex",
+      conflicts,
+      deleted,
+      now,
+    ),
     today,
     days,
     deleted,
@@ -1345,5 +1381,7 @@ export function dataSignature(doc) {
     workoutDays: source.workoutDays,
     weeklyWorkoutTarget: source.weeklyWorkoutTarget,
     workoutPlanBackups: source.workoutPlanBackups,
+    exerciseWeightLog: source.exerciseWeightLog,
+    photoIndex: source.photoIndex,
   });
 }

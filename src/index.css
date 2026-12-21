@@ -1,4 +1,9 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
-body { padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom); }
+body {
+  padding-top: env(safe-area-inset-top);
+  padding-bottom: env(safe-area-inset-bottom);
+  background: #0B1220;
+  color: #F4F7FB;
+}

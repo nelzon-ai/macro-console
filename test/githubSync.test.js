@@ -245,7 +245,7 @@ test("writes latest.json and today's snapshot, creating files when they are miss
   const backup = JSON.parse(base64ToUtf8(puts[0].body.content));
   assert.equal(backup.today.day.weight, 174.4);
   assert.equal(JSON.stringify(backup).includes("test-token-not-real"), false);
-  assert.deepEqual(Object.keys(decoded), ["exportedAt", "targets", "meta", "history", "recipes", "bodyComp", "measurements", "milestones", "mealTypes", "supplementGroups", "supplementRules", "workoutDays", "weeklyWorkoutTarget", "workoutPlanBackups", "today", "days", "deleted", "conflicts", "applied"]);
+  assert.deepEqual(Object.keys(decoded), ["exportedAt", "targets", "meta", "history", "recipes", "bodyComp", "measurements", "milestones", "mealTypes", "supplementGroups", "supplementRules", "workoutDays", "weeklyWorkoutTarget", "workoutPlanBackups", "exerciseWeightLog", "photoIndex", "today", "days", "deleted", "conflicts", "applied"]);
   assert.equal(decoded.recipes[0].name, "Café oats");
   assert.equal(decoded.token, undefined);
   assert.equal(decoded.photo, undefined);
@@ -356,7 +356,7 @@ test("disconnect removes the token from storage", () => {
 
 test("payload keeps the export shape and drops anything else", () => {
   const payload = payloadForUpload(samplePayload());
-  assert.deepEqual(Object.keys(payload), ["exportedAt", "targets", "meta", "history", "recipes", "bodyComp", "measurements", "milestones", "mealTypes", "supplementGroups", "supplementRules", "workoutDays", "weeklyWorkoutTarget", "workoutPlanBackups", "today", "days", "deleted", "conflicts", "applied"]);
+  assert.deepEqual(Object.keys(payload), ["exportedAt", "targets", "meta", "history", "recipes", "bodyComp", "measurements", "milestones", "mealTypes", "supplementGroups", "supplementRules", "workoutDays", "weeklyWorkoutTarget", "workoutPlanBackups", "exerciseWeightLog", "photoIndex", "today", "days", "deleted", "conflicts", "applied"]);
   assert.equal(payload.workoutDays[0].key, "dayA");
   assert.deepEqual(payload.workoutPlanBackups, []);
   assert.equal(JSON.stringify(payload).includes("secret-photo"), false);
@@ -382,32 +382,29 @@ test("an auth failure is not retried automatically as pending", async () => {
   assert.match(result.message, /token/i);
 });
 
-test("a failed remote read keeps local data and still uploads this phone", async () => {
+test("a failed remote read keeps local data and does not overwrite the private backup", async () => {
   setup();
   const payload = samplePayload();
   registerPayloadGetter(() => payload);
   let applied = 0;
   registerMergeApplier(() => { applied += 1; });
-  let latestGets = 0;
   const { calls } = installHappyFetch({
+    latestSha: "remote-sha",
+    latestText: `${JSON.stringify({ history: [{ date: "2026-01-02", calories: 100 }] })}\n`,
     onGet(path) {
       if (path !== LATEST_PATH) return null;
-      latestGets += 1;
-      if (latestGets === 1) return json(500, { message: "unavailable" });
-      return null;
+      return json(500, { message: "unavailable" });
     },
   });
   const result = await syncNow();
-  assert.equal(result.ok, true);
+  assert.equal(result.ok, false);
+  assert.equal(result.pending, true);
   assert.equal(applied, 0);
   assert.equal(payload.history.length, 1);
-  const latest = calls.find((c) => c.method === "PUT" && c.url.includes("data/latest.json"));
-  const decoded = JSON.parse(base64ToUtf8(latest.body.content));
-  assert.equal(decoded.history[0].date, "2026-10-23");
-  assert.equal(calls.some((c) => c.method === "DELETE"), false);
+  assert.equal(calls.some((c) => c.method === "PUT" && c.url.includes("data/latest.json")), false);
 });
 
-test("invalid remote JSON does not change local data and uploads this phone", async () => {
+test("invalid remote JSON does not change local data and does not overwrite the private backup", async () => {
   setup();
   const payload = samplePayload();
   registerPayloadGetter(() => payload);
@@ -415,13 +412,11 @@ test("invalid remote JSON does not change local data and uploads this phone", as
   registerMergeApplier(() => { applied += 1; });
   const { calls } = installHappyFetch({ latestSha: "abc123", latestText: "not-json{" });
   const result = await syncNow();
-  assert.equal(result.ok, true);
+  assert.equal(result.ok, false);
+  assert.equal(result.pending, true);
   assert.equal(applied, 0);
   assert.equal(payload.recipes[0].name, "Café oats");
-  const latest = calls.find((c) => c.method === "PUT" && c.url.includes("data/latest.json"));
-  const decoded = JSON.parse(base64ToUtf8(latest.body.content));
-  assert.equal(decoded.recipes[0].name, "Café oats");
-  assert.equal(decoded.remote, undefined);
+  assert.equal(calls.some((c) => c.method === "PUT" && c.url.includes("data/latest.json")), false);
 });
 
 test("merges a remote entry into the upload and the local applier", async () => {

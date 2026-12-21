@@ -59,28 +59,14 @@ import {
   toRoundedPounds,
   weightUnitOf,
 } from "./unitDisplay.js";
-
-// ---------------------------------------------------------------------------
-// Palette / tokens — warm charcoal "instrument console" theme.
-// Custom colors go through inline style (no Tailwind arbitrary values,
-// since this environment has no JIT compiler).
-// ---------------------------------------------------------------------------
-const palette = {
-  bg: "#161412",
-  panel: "#211E1A",
-  panelAlt: "#28241F",
-  border: "#3A342C",
-  borderSoft: "#2C2822",
-  text: "#F2ECE1",
-  textMuted: "#9C9186",
-  textFaint: "#6E645A",
-  amber: "#E0A83E",
-  rust: "#C1704F",
-  olive: "#93AC79",
-  steel: "#6E93AB",
-  plum: "#9C86B0",
-  alert: "#C1543F",
-};
+import { palette } from "./theme.js";
+import { suggestedProgramme, programmeAlreadyApplied, backupCurrentPlan, PROGRESSION_RULES, programmePhase, JANUARY_START } from "./programme.js";
+import { latestBodySnapshot, suggestNutrition } from "./nutritionPlan.js";
+import { recentLoggedFoods, cloneFoodsForDay, quickAddFood, missedLogDates, catchUpCopy } from "./quickLog.js";
+import { goalCards } from "./goalProgress.js";
+import { historyRows, dayDetail } from "./historyArchive.js";
+import { buildBackupPayload } from "./backup.js";
+import { restoreKeepingHistory } from "./historyArchive.js";
 
 const WORKOUT_TYPES = ["Strength", "Cardio", "Mobility", "Sport", "Rest day (active)", "Other"];
 // ---------------------------------------------------------------------------
@@ -752,7 +738,7 @@ function NumInput({ value, onChange, placeholder, wide }) {
 
 function Button({ children, onClick, variant = "primary", disabled, full, size = "md", grow }) {
   const styles = {
-    primary: { background: palette.amber, color: "#1B1815", border: "none" },
+    primary: { background: palette.amber, color: palette.ink, border: "none" },
     ghost: { background: "transparent", color: palette.text, border: `1px solid ${palette.border}` },
     danger: { background: "transparent", color: palette.alert, border: `1px solid ${palette.alert}` },
   }[variant];
@@ -923,7 +909,7 @@ function ExerciseSetInputs({ defaults, repsPlaceholder, onLog }) {
         className="font-mono rounded-lg px-2 py-1.5 text-sm outline-none border"
         style={{ width: 56, background: palette.panel, borderColor: palette.border, color: palette.text }}
       />
-      <Button onClick={() => onLog(Number(weight), reps ? Number(reps) : null)} disabled={!weight || Number(weight) <= 0} size="sm">Log</Button>
+      <Button onClick={() => onLog(Number(weight), reps ? Number(reps) : null)} disabled={weight === "" || Number(weight) < 0} size="sm">Log</Button>
     </div>
   );
 }
@@ -995,10 +981,12 @@ function ExerciseLogCard({ ex, dayKey, setsDone, exerciseLog, today, agreedWeigh
         />
       )}
       {bodyweight && (
-        <div className="flex items-center justify-between pt-2" style={{ borderTop: `1px solid ${palette.border}` }}>
-          <span className="font-mono" style={{ color: palette.textFaint, fontSize: 10 }}>Bodyweight — nothing to log here</span>
-          <Button onClick={() => onMarkDone()} size="sm">Mark done</Button>
-        </div>
+        <ExerciseSetInputs
+          key={`${ex.name}-${shownSet}-bw`}
+          defaults={{ weight: "0", reps: defaults.reps }}
+          repsPlaceholder={repsPlaceholder}
+          onLog={(_weight, reps) => onLog(dayKey, ex.name, 0, reps || 1)}
+        />
       )}
       {recommendation && (
         <div className="font-mono mt-1.5" style={{ color: palette.textFaint, fontSize: 10 }}>{recommendation}</div>
@@ -1106,7 +1094,7 @@ export default function MacroConsole() {
   const [toast, setToast] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
   const [lastFailedSave, setLastFailedSave] = useState(null);
-  const [statsPeriod, setStatsPeriod] = useState("7");
+  const [statsPeriod, setStatsPeriod] = useState("all");
   const [copyModalText, setCopyModalText] = useState(null);
   const [logMessages, setLogMessages] = useState([]);
   const [logInput, setLogInput] = useState("");
@@ -1152,6 +1140,12 @@ export default function MacroConsole() {
   const [sessionMode, setSessionMode] = useState("circuit");
   const [sessionReps, setSessionReps] = useState("");
   const [progressSubView, setProgressSubView] = useState("body");
+  const [historyOpenDate, setHistoryOpenDate] = useState(null);
+  const [quickAdd, setQuickAdd] = useState({ calories: "", protein: "" });
+  const [stepsDraft, setStepsDraft] = useState("");
+  const [programmeDismissed, setProgrammeDismissed] = useState(() => {
+    try { return localStorage.getItem("macroConsole.ui.programmeDismissed") || ""; } catch (e) { return ""; }
+  });
   const [homeProgressExpanded, setHomeProgressExpanded] = useState(false);
   const [quickLogOpen, setQuickLogOpen] = useState(false);
   const [statsMessages, setStatsMessages] = useState([]);
@@ -1185,6 +1179,7 @@ export default function MacroConsole() {
   const patchDayDebounce = useRef(null);
   const daySaverRef = useRef(null);
   const flushDaySaveRef = useRef(() => {});
+  const dayDataRef = useRef(dayData);
   const restIntervalRef = useRef(null);
   const nextIndexRef = useRef(null);
   const sessionIndexRef = useRef(0);
@@ -1276,6 +1271,7 @@ export default function MacroConsole() {
         safeGet("targets"), safeGet("meta"), safeGet("history"), safeGet(`day:${todayStr()}`), safeGet("recipes"), safeGet("bodycomp"), safeGet("measurements"), safeGet("photoIndex"), safeGet("exerciseWeightLog"), safeGet("exerciseFeedback"), safeGet("nextWeightOverride"),
         safeGet("milestones"), safeGet("mealTypes"), safeGet("supplementGroups"), safeGet("supplementRules"), safeGet("workoutDays"), safeGet("weeklyWorkoutTarget"), safeGet("syncDays"), safeGet("workoutPlanBackups"),
       ]);
+      // Opening a new version only reads. Missing keys stay in memory and are not written back.
       // Saved values win. Missing keys stay as in-memory placeholders and are not written back,
       // so an update cannot overwrite food logs, targets, or sync settings already on the phone.
       const readJson = (raw) => {
@@ -1376,6 +1372,7 @@ export default function MacroConsole() {
   useEffect(() => { historyRef.current = history; }, [history]);
   useEffect(() => { metaRef.current = meta; }, [meta]);
   useEffect(() => { dateStrRef.current = dateStr; }, [dateStr]);
+  useEffect(() => { dayDataRef.current = dayData; }, [dayData]);
 
   const selectedDayMode = (workoutDays.find((day) => day.key === workoutDayView) || {}).mode || "circuit";
   useEffect(() => {
@@ -1790,34 +1787,42 @@ export default function MacroConsole() {
     };
   }, []);
 
-  function patchDay(patcher) {
-    if (dayData.locked) return;
-    const targetDate = dateStr;
-    setDayData((d) => {
-      const newDay = patcher(d);
-      pendingPatchDay.current = newDay;
-      return newDay;
-    });
+  function patchDay(patcher, immediate = false) {
+    const current = dayDataRef.current || dayData;
+    if (current.locked) return;
+    const targetDate = dateStrRef.current || dateStr;
+    const newDay = patcher(current);
+    dayDataRef.current = newDay;
+    pendingPatchDay.current = newDay;
+    setDayData(newDay);
     if (patchDayDebounce.current) clearTimeout(patchDayDebounce.current);
-    patchDayDebounce.current = setTimeout(() => {
-      if (pendingPatchDay.current) {
-        const day = pendingPatchDay.current;
-        pendingPatchDay.current = null;
-        persist(day, targetDate);
-        queueCloudSync();
-      }
-    }, 700);
+    const write = () => {
+      if (!pendingPatchDay.current) return;
+      const day = pendingPatchDay.current;
+      pendingPatchDay.current = null;
+      persist(day, targetDate);
+      queueCloudSync();
+    };
+    if (immediate) write();
+    else patchDayDebounce.current = setTimeout(write, 700);
   }
 
   function addWater(ml) {
     const waterUpdatedAt = new Date().toISOString();
-    patchDay((d) => ({ ...d, water: Math.max(0, (d.water || 0) + ml), waterUpdatedAt }));
+    patchDay((d) => ({ ...d, water: Math.max(0, (d.water || 0) + ml), waterUpdatedAt }), true);
     showToast(`${ml > 0 ? "+" : ""}${ml}ml water${!isToday ? ` (${shortDate(dateStr)})` : ""}`);
   }
   function addSteps(n) {
     const stepsUpdatedAt = new Date().toISOString();
-    patchDay((d) => ({ ...d, steps: Math.max(0, (d.steps || 0) + n), stepsUpdatedAt }));
+    patchDay((d) => ({ ...d, steps: Math.max(0, (d.steps || 0) + n), stepsUpdatedAt }), true);
     showToast(`${n > 0 ? "+" : ""}${n.toLocaleString()} steps${!isToday ? ` (${shortDate(dateStr)})` : ""}`);
+  }
+  function setStepsTotal(value) {
+    const n = Math.max(0, Math.round(Number(value) || 0));
+    const stepsUpdatedAt = new Date().toISOString();
+    patchDay((d) => ({ ...d, steps: n, stepsUpdatedAt }), true);
+    setStepsDraft("");
+    showToast(`${n.toLocaleString()} steps saved`);
   }
 
   async function markTrainedToday(silent = false) {
@@ -2098,7 +2103,7 @@ export default function MacroConsole() {
       if (!weight || weight <= 0) { showToast("Enter a weight first"); return; }
       await logExerciseWeight(step.dayKey, step.ex.name, weight, reps, step.setNumber);
     } else {
-      await markTrainedToday(true);
+      await logExerciseWeight(step.dayKey, step.ex.name, 0, reps || 1, step.setNumber);
     }
     advanceSession();
   }
@@ -2114,18 +2119,24 @@ export default function MacroConsole() {
   }
 
   async function logExerciseWeight(dayKey, name, weight, reps, setNumber) {
-    if (!weight || weight <= 0) return;
+    const bodyweight = weight == null || weight === "" || Number(weight) === 0;
+    if (!bodyweight && (!weight || weight <= 0)) return;
+    if (bodyweight && !(reps > 0)) {
+      await markTrainedToday(true);
+      return;
+    }
+    const loggedWeight = bodyweight ? 0 : weight;
     const priorWeights = exerciseLog.filter((l) => l.exercise === name).map((l) => l.weight);
-    const isPR = priorWeights.length > 0 && weight > Math.max(...priorWeights);
+    const isPR = !bodyweight && priorWeights.length > 0 && loggedWeight > Math.max(...priorWeights);
     const todaysSetsForExercise = exerciseLog.filter((l) => l.exercise === name && l.date === todayStr()).length;
-    const entry = { id: genId(), date: todayStr(), dayKey, exercise: name, weight, setNumber: setNumber || todaysSetsForExercise + 1 };
+    const entry = { id: genId(), date: todayStr(), dayKey, exercise: name, weight: loggedWeight, setNumber: setNumber || todaysSetsForExercise + 1 };
     if (reps != null && reps > 0) entry.reps = reps;
     const newLog = [...exerciseLog, entry];
     setExerciseLog(newLog);
     try {
       await window.storage.set("exerciseWeightLog", JSON.stringify(newLog), false);
       const repsSuffix = entry.reps ? ` × ${entry.reps}` : "";
-      showToast(isPR ? `New PR — ${name}! ${weight}lb${repsSuffix}` : `Logged ${weight}lb${repsSuffix} — ${name}`);
+      showToast(isPR ? `New PR — ${name}! ${loggedWeight}lb${repsSuffix}` : (bodyweight ? `Logged ${name}${repsSuffix}` : `Logged ${loggedWeight}lb${repsSuffix} — ${name}`));
     } catch (e) {
       showToast("Logged in session — storage still failing");
     }
@@ -2725,114 +2736,87 @@ export default function MacroConsole() {
     }
     setImportBusy(true);
     try {
-      let newHistory = history;
-      let newRecipes = recipes;
-      let newTargets = targets;
-      let newMeta = meta;
-      let newBodyComp = bodyComp;
-      let newMeasurements = measurements;
+      const current = {
+        targets, meta, history, recipes, bodyComp, measurements, milestones, mealTypes,
+        supplementGroups, supplementRules, workoutDays, weeklyWorkoutTarget, workoutPlanBackups,
+        days: daysRef.current || [],
+        exerciseWeightLog: exerciseLog,
+        photoIndex,
+        photos: photoCache,
+      };
+      const restored = restoreKeepingHistory(current, parsed);
       const writes = [];
-      let touchedCurrentDay = false;
-
-      const plan = planPatchFromObject(parsed);
-      if (plan.targets) {
-        newTargets = plan.targets;
-        writes.push(window.storage.set("targets", JSON.stringify(newTargets), false));
+      if (restored.targets) {
+        const nextTargets = mergeTargets(restored.targets);
+        setTargets(nextTargets);
+        setTargetForm(targetsToForm(nextTargets));
+        writes.push(window.storage.set("targets", JSON.stringify(nextTargets), false));
       }
-      if (parsed.meta && typeof parsed.meta === "object") {
-        newMeta = { ...meta, ...parsed.meta };
-        writes.push(window.storage.set("meta", JSON.stringify(newMeta), false));
+      if (restored.meta) {
+        setMeta(restored.meta);
+        metaRef.current = restored.meta;
+        writes.push(window.storage.set("meta", JSON.stringify(restored.meta), false));
       }
-      if (Array.isArray(parsed.bodyComp)) {
-        parsed.bodyComp.forEach((e) => { if (e.date) newBodyComp = upsertBodyComp(newBodyComp, e); });
-        writes.push(window.storage.set("bodycomp", JSON.stringify(newBodyComp), false));
+      setHistory(restored.history || []);
+      historyRef.current = restored.history || [];
+      writes.push(window.storage.set("history", JSON.stringify(restored.history || []), false));
+      setRecipes(restored.recipes || []);
+      writes.push(window.storage.set("recipes", JSON.stringify(restored.recipes || []), false));
+      setBodyComp(restored.bodyComp || []);
+      writes.push(window.storage.set("bodycomp", JSON.stringify(restored.bodyComp || []), false));
+      setMeasurements(restored.measurements || []);
+      writes.push(window.storage.set("measurements", JSON.stringify(restored.measurements || []), false));
+      if (Array.isArray(restored.milestones)) {
+        setMilestones(restored.milestones);
+        writes.push(window.storage.set("milestones", JSON.stringify(restored.milestones), false));
       }
-      if (Array.isArray(parsed.measurements)) {
-        parsed.measurements.forEach((e) => { if (e.date) newMeasurements = upsertMeasurements(newMeasurements, e); });
-        writes.push(window.storage.set("measurements", JSON.stringify(newMeasurements), false));
+      if (Array.isArray(restored.mealTypes)) {
+        setMealTypes(restored.mealTypes);
+        writes.push(window.storage.set("mealTypes", JSON.stringify(restored.mealTypes), false));
       }
-      if (Array.isArray(parsed.history)) {
-        parsed.history.forEach((h) => {
-          if (!h.date) return;
-          const summary = {
-            date: h.date, calories: Number(h.calories) || 0, protein: Number(h.protein) || 0,
-            carbs: Number(h.carbs) || 0, fat: Number(h.fat) || 0, fiber: Number(h.fiber) || 0,
-            weight: h.weight != null ? Number(h.weight) : null,
-            water: Number(h.water) || 0, steps: h.steps != null ? Number(h.steps) : null,
-            workoutDone: !!h.workoutDone,
-          };
-          newHistory = upsertHistory(newHistory, summary);
-          const dayPayload = {
-            foods: summary.calories > 0 ? [{ id: genId(), name: "Imported total", calories: summary.calories, protein: summary.protein, carbs: summary.carbs, fat: summary.fat, fiber: summary.fiber }] : [],
-            weight: summary.weight, water: summary.water, steps: summary.steps,
-            workout: summary.workoutDone ? { done: true, type: "Other", duration: 0 } : null,
-            locked: true,
-          };
-          rememberDay(h.date, dayPayload);
-          writes.push(window.storage.set(`day:${h.date}`, JSON.stringify(dayPayload), false));
-          if (h.date === dateStr) touchedCurrentDay = true;
-        });
+      if (Array.isArray(restored.supplementGroups)) {
+        setSupplementGroups(restored.supplementGroups);
+        writes.push(window.storage.set("supplementGroups", JSON.stringify(restored.supplementGroups), false));
       }
-      if (Array.isArray(parsed.recipes)) {
-        parsed.recipes.forEach((r) => {
-          if (!r.name) return;
-          newRecipes = upsertRecipe(newRecipes, {
-            id: genId(), name: r.name, calories: Number(r.calories) || 0, protein: Number(r.protein) || 0,
-            carbs: Number(r.carbs) || 0, fat: Number(r.fat) || 0, fiber: Number(r.fiber) || 0,
-            ingredients: Array.isArray(r.ingredients) ? r.ingredients.map((i) => ({ id: genId(), name: i.name || "", amount: i.amount || "", unit: i.unit || "" })) : [],
-            method: r.method || "",
-            mealType: r.mealType || "Uncategorized",
-          });
-        });
-        writes.push(window.storage.set("recipes", JSON.stringify(newRecipes), false));
+      if (Array.isArray(restored.supplementRules)) {
+        setSupplementRules(restored.supplementRules);
+        writes.push(window.storage.set("supplementRules", JSON.stringify(restored.supplementRules), false));
       }
-      let restoredToday = null;
-      if (parsed.today && parsed.today.date && parsed.today.day) {
-        restoredToday = parsed.today;
-        const summary = buildSummary(parsed.today.date, parsed.today.day);
-        newHistory = upsertHistory(newHistory, summary);
-        rememberDay(parsed.today.date, parsed.today.day);
-        writes.push(window.storage.set(`day:${parsed.today.date}`, JSON.stringify(parsed.today.day), false));
-        if (parsed.today.date === dateStr) touchedCurrentDay = true;
+      if (Array.isArray(restored.workoutDays) && restored.workoutDays.length) {
+        setWorkoutDays(restored.workoutDays);
+        writes.push(window.storage.set("workoutDays", JSON.stringify(restored.workoutDays), false));
       }
-      if (Array.isArray(parsed.history) || restoredToday) {
-        writes.push(window.storage.set("history", JSON.stringify(newHistory), false));
+      if (restored.weeklyWorkoutTarget != null) {
+        setWeeklyWorkoutTarget(restored.weeklyWorkoutTarget);
+        writes.push(window.storage.set("weeklyWorkoutTarget", JSON.stringify(restored.weeklyWorkoutTarget), false));
       }
-      if (plan.milestones) writes.push(window.storage.set("milestones", JSON.stringify(plan.milestones), false));
-      if (plan.mealTypes) writes.push(window.storage.set("mealTypes", JSON.stringify(plan.mealTypes), false));
-      if (plan.supplementGroups) writes.push(window.storage.set("supplementGroups", JSON.stringify(plan.supplementGroups), false));
-      if (plan.supplementRules) writes.push(window.storage.set("supplementRules", JSON.stringify(plan.supplementRules), false));
-      if (plan.workoutDays) writes.push(window.storage.set("workoutDays", JSON.stringify(plan.workoutDays), false));
-      if (Object.prototype.hasOwnProperty.call(plan, "weeklyWorkoutTarget")) {
-        writes.push(window.storage.set("weeklyWorkoutTarget", JSON.stringify(plan.weeklyWorkoutTarget), false));
+      if (Array.isArray(restored.workoutPlanBackups)) {
+        setWorkoutPlanBackups(restored.workoutPlanBackups);
+        writes.push(window.storage.set("workoutPlanBackups", JSON.stringify(restored.workoutPlanBackups), false));
       }
-
-      // Storage may still be failing — settle every write independently so the local
-      // session updates regardless, rather than letting one storage failure block the rest.
+      if (Array.isArray(restored.exerciseWeightLog)) {
+        setExerciseLog(restored.exerciseWeightLog);
+        writes.push(window.storage.set("exerciseWeightLog", JSON.stringify(restored.exerciseWeightLog), false));
+      }
+      if (Array.isArray(restored.photoIndex)) {
+        setPhotoIndex(restored.photoIndex);
+        writes.push(window.storage.set("photoIndex", JSON.stringify(restored.photoIndex), false));
+      }
+      if (restored.photos && typeof restored.photos === "object") {
+        setPhotoCache((cur) => ({ ...cur, ...restored.photos }));
+        for (const [id, dataUrl] of Object.entries(restored.photos)) {
+          if (dataUrl) writes.push(window.storage.set(`photo:${id}`, dataUrl, false));
+        }
+      }
+      daysRef.current = restored.days || [];
+      writes.push(window.storage.set("syncDays", JSON.stringify(daysRef.current), false));
+      for (const rec of daysRef.current) {
+        if (rec && rec.date && rec.day) writes.push(window.storage.set(`day:${rec.date}`, JSON.stringify(rec.day), false));
+      }
+      const viewed = daysRef.current.find((rec) => rec && rec.date === dateStr);
+      if (viewed && viewed.day) setDayData(viewed.day);
       const results = await Promise.allSettled(writes);
       const anyStorageFailed = results.some((r) => r.status === "rejected");
-
-      if (plan.milestones) setMilestones(plan.milestones);
-      if (plan.mealTypes) setMealTypes(plan.mealTypes);
-      if (plan.supplementGroups) setSupplementGroups(plan.supplementGroups);
-      if (plan.supplementRules) setSupplementRules(plan.supplementRules);
-      if (plan.workoutDays) {
-        setWorkoutDays(plan.workoutDays);
-        setWorkoutDayView((cur) => (plan.workoutDays.some((day) => day.key === cur) ? cur : (plan.workoutDays[0] ? plan.workoutDays[0].key : "dayA")));
-      }
-      if (Object.prototype.hasOwnProperty.call(plan, "weeklyWorkoutTarget")) setWeeklyWorkoutTarget(plan.weeklyWorkoutTarget);
-
-      setTargets(newTargets);
-      setTargetForm(targetsToForm(newTargets));
-      setMeta(newMeta);
-      setHistory(newHistory);
-      setRecipes(newRecipes);
-      setBodyComp(newBodyComp);
-      setMeasurements(newMeasurements);
-      if (touchedCurrentDay) {
-        if (restoredToday && restoredToday.date === dateStr) setDayData(restoredToday.day);
-        else await loadDay(dateStr);
-      }
       setImportText("");
       showToast(anyStorageFailed ? "Restored into this session (storage still failing)" : "Restored and saved");
       queueCloudSync();
@@ -2843,14 +2827,19 @@ export default function MacroConsole() {
     }
   }
 
-  function buildFullBackup() {
-    return JSON.stringify({
-      exportedAt: new Date().toISOString(),
+  function buildFullBackup(photoMap) {
+    return JSON.stringify(buildBackupPayload({
       targets, meta, history, recipes, bodyComp, measurements,
       milestones, mealTypes, supplementGroups, supplementRules, workoutDays, weeklyWorkoutTarget, workoutPlanBackups,
       today: { date: dateStr, day: dayData },
       days: daysRef.current || [],
-    });
+      exerciseWeightLog: exerciseLog,
+      exerciseFeedback,
+      nextWeightOverride,
+      photoIndex,
+      photos: photoMap || photoCache,
+      suppTicks,
+    }));
   }
 
   async function applyMergedBackup(merged, extra) {
@@ -2897,6 +2886,14 @@ export default function MacroConsole() {
       setWorkoutPlanBackups(merged.workoutPlanBackups);
       writes.push(window.storage.set("workoutPlanBackups", JSON.stringify(merged.workoutPlanBackups), false));
     }
+    if (merged && Array.isArray(merged.exerciseWeightLog)) {
+      setExerciseLog(merged.exerciseWeightLog);
+      writes.push(window.storage.set("exerciseWeightLog", JSON.stringify(merged.exerciseWeightLog), false));
+    }
+    if (merged && Array.isArray(merged.photoIndex)) {
+      setPhotoIndex(merged.photoIndex);
+      writes.push(window.storage.set("photoIndex", JSON.stringify(merged.photoIndex), false));
+    }
     if (extra && extra.settings && Object.keys(extra.settings).length) {
       await writePlanPatch(extra.settings, { sync: false });
     }
@@ -2921,7 +2918,13 @@ export default function MacroConsole() {
   }
 
   async function handleCopyBackup() {
-    const text = buildFullBackup();
+    const photoMap = { ...photoCache };
+    for (const photo of photoIndex) {
+      if (!photo || !photo.id || photoMap[photo.id]) continue;
+      const stored = await safeGet(`photo:${photo.id}`);
+      if (stored) photoMap[photo.id] = stored;
+    }
+    const text = buildFullBackup(photoMap);
     try {
       await navigator.clipboard.writeText(text);
       showToast("Backup copied — paste it somewhere safe");
@@ -3171,7 +3174,7 @@ export default function MacroConsole() {
   const recipeMatches = foodForm.name.trim().length > 0
     ? recipes.filter((r) => r.name.toLowerCase().includes(foodForm.name.trim().toLowerCase())).slice(0, 6)
     : [];
-  const bodyFatTrend = [...bodyComp].sort((a, b) => a.date.localeCompare(b.date)).slice(-14).filter((e) => e.bodyFatPct != null).map((e) => ({ ...e, label: shortDate(e.date) }));
+  const bodyFatTrend = [...bodyComp].sort((a, b) => a.date.localeCompare(b.date)).filter((e) => e.bodyFatPct != null).map((e) => ({ ...e, label: shortDate(e.date) }));
   const waistTrend = [...measurements].sort((a, b) => a.date.localeCompare(b.date)).slice(-12).filter((e) => e.waist != null).map((e) => ({ ...e, label: shortDate(e.date) }));
   const statsRows = statsRowsFor(statsPeriod);
   const stats = computeStats(statsRows, statsPeriod === "all" ? "all" : Number(statsPeriod));
@@ -3260,6 +3263,94 @@ export default function MacroConsole() {
     const fromScan = [...bodyComp].reverse().find((e) => e && e.date === today && e.weight != null && e.weight !== "");
     return fromScan ? bodyWeightSource(fromScan) : null;
   })();
+
+  function logFoodItem(item) {
+    if (!item || dayDataRef.current.locked) return;
+    const current = dayDataRef.current || dayData;
+    const newDay = { ...current, foods: [...(current.foods || []), item] };
+    dayDataRef.current = newDay;
+    setDayData(newDay);
+    scheduleDaySave(newDay, dateStrRef.current || dateStr);
+  }
+
+  function logRecentFood(food) {
+    logFoodItem({
+      id: genId(),
+      name: food.name,
+      calories: food.calories,
+      protein: food.protein,
+      carbs: food.carbs,
+      fat: food.fat,
+      fiber: food.fiber,
+      mealType: food.mealType || undefined,
+    });
+    showToast(`Logged ${food.name}`);
+  }
+
+  async function copyYesterdayFoods() {
+    const yesterday = addDays(dateStr, -1);
+    let source = (daysRef.current || []).find((rec) => rec && rec.date === yesterday);
+    if (!source) {
+      const raw = await safeGet(`day:${yesterday}`);
+      if (raw) {
+        try { source = { date: yesterday, day: JSON.parse(raw) }; } catch (e) { source = null; }
+      }
+    }
+    const foods = cloneFoodsForDay(source && source.day && source.day.foods, genId);
+    if (!foods.length) {
+      showToast("Nothing logged yesterday to copy");
+      return;
+    }
+    const current = dayDataRef.current || dayData;
+    const newDay = { ...current, foods: [...(current.foods || []), ...foods] };
+    dayDataRef.current = newDay;
+    setDayData(newDay);
+    scheduleDaySave(newDay, dateStr);
+    showToast(`Copied ${foods.length} item${foods.length === 1 ? "" : "s"} from yesterday`);
+  }
+
+  function submitQuickAdd() {
+    const item = quickAddFood({ name: "Quick add", calories: quickAdd.calories, protein: quickAdd.protein }, genId);
+    if (!item) return;
+    logFoodItem(item);
+    setQuickAdd({ calories: "", protein: "" });
+    showToast("Quick add logged");
+  }
+
+  async function applySuggestedProgramme() {
+    const suggested = suggestedProgramme(todayStr());
+    const snapshot = backupCurrentPlan(workoutDays, weeklyWorkoutTarget, new Date().toISOString());
+    const backups = snapshot ? [...workoutPlanBackups, snapshot] : workoutPlanBackups;
+    setWorkoutPlanBackups(backups);
+    setWorkoutDays(suggested.workoutDays);
+    setWeeklyWorkoutTarget(suggested.weeklyWorkoutTarget);
+    setWorkoutDayView(suggested.workoutDays[0].key);
+    try {
+      await window.storage.set("workoutPlanBackups", JSON.stringify(backups), false);
+      await window.storage.set("workoutDays", JSON.stringify(suggested.workoutDays), false);
+      await window.storage.set("weeklyWorkoutTarget", JSON.stringify(suggested.weeklyWorkoutTarget), false);
+    } catch (e) {}
+    queueCloudSync();
+    showToast("New plan saved. Your previous plan is kept.");
+  }
+
+  async function applyNutritionSuggestion() {
+    const suggestion = suggestNutrition(latestBodySnapshot(bodyComp, history), targets);
+    if (!suggestion.ready) return;
+    const next = {
+      ...targets,
+      calories: suggestion.calories,
+      protein: suggestion.protein,
+      carbs: suggestion.carbs,
+      fat: suggestion.fat,
+      fiber: suggestion.fiber,
+    };
+    setTargets(next);
+    setTargetForm(targetsToForm(next));
+    try { await window.storage.set("targets", JSON.stringify(next), false); } catch (e) {}
+    queueCloudSync();
+    showToast("Suggestion applied. You can still edit targets.");
+  }
 
   function renderQuickLogBody() {
     return (
@@ -3362,6 +3453,8 @@ export default function MacroConsole() {
       workoutDays,
       weeklyWorkoutTarget,
       workoutPlanBackups,
+      exerciseWeightLog: exerciseLog,
+      photoIndex,
       today: { date, day },
       days: daysRef.current || [],
     };
@@ -3390,13 +3483,13 @@ export default function MacroConsole() {
   return (
     <div className="w-full min-h-screen font-body" style={{ background: palette.bg }}>
       <style>{`
-        @import url('https://fonts.googleapis.com/css2?family=Oswald:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600&display=swap');
+        @import url('https://fonts.googleapis.com/css2?family=Sora:wght@500;600;700&family=Manrope:wght@400;500;600;700&display=swap');
         :root {
           --amber: ${palette.amber}; --steel: ${palette.steel}; --panelAlt: ${palette.panelAlt}; --textFaint: ${palette.textFaint};
         }
-        .font-display { font-family: 'Oswald', sans-serif; }
-        .font-mono { font-family: 'IBM Plex Mono', monospace; }
-        .font-body { font-family: 'Inter', sans-serif; }
+        .font-display { font-family: 'Sora', sans-serif; }
+        .font-mono { font-family: 'Manrope', sans-serif; }
+        .font-body { font-family: 'Manrope', sans-serif; }
         input:focus { outline: 2px solid ${palette.amber}; outline-offset: 1px; }
         button:focus-visible { outline: 2px solid ${palette.amber}; outline-offset: 2px; }
         input[type="number"]::-webkit-outer-spin-button,
@@ -3404,7 +3497,7 @@ export default function MacroConsole() {
         input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
       `}</style>
 
-      <div className="max-w-xl mx-auto px-4 py-4 pb-24">
+      <div className="max-w-xl mx-auto px-4 py-4 pb-32">
         {/* Header */}
         <div className="flex items-center justify-between mb-3">
           <div className="font-display font-semibold uppercase" style={{ color: palette.text, fontSize: 18, letterSpacing: "0.06em" }}>
@@ -3656,6 +3749,70 @@ export default function MacroConsole() {
               )}
             </Panel>
 
+            {(() => {
+              const cards = goalCards({ history, bodyComp, measurements, exerciseLog, workoutDays, today: todayStr() });
+              const missed = missedLogDates(history, todayStr());
+              const recents = recentLoggedFoods(daysRef.current, dayData.foods);
+              return (
+                <>
+                  <Panel className="mb-3">
+                    <Label>This chapter</Label>
+                    <div className="grid grid-cols-3 gap-2">
+                      <div className="rounded-xl px-2 py-2" style={{ background: palette.panelAlt }}>
+                        <div className="font-mono" style={{ color: palette.textFaint, fontSize: 10 }}>Logging</div>
+                        <div className="font-display" style={{ color: palette.amber, fontSize: 22 }}>{cards.loggingStreak}</div>
+                        <div className="font-mono" style={{ color: palette.textFaint, fontSize: 10 }}>day streak</div>
+                      </div>
+                      <div className="rounded-xl px-2 py-2" style={{ background: palette.panelAlt }}>
+                        <div className="font-mono" style={{ color: palette.textFaint, fontSize: 10 }}>Arms</div>
+                        <div className="font-display" style={{ color: palette.steel, fontSize: 22 }}>{cards.armSets}</div>
+                        <div className="font-mono" style={{ color: palette.textFaint, fontSize: 10 }}>sets this week</div>
+                      </div>
+                      <div className="rounded-xl px-2 py-2" style={{ background: palette.panelAlt }}>
+                        <div className="font-mono" style={{ color: palette.textFaint, fontSize: 10 }}>Core</div>
+                        <div className="font-display" style={{ color: palette.plum, fontSize: 22 }}>{cards.coreSets}</div>
+                        <div className="font-mono" style={{ color: palette.textFaint, fontSize: 10 }}>sets this week</div>
+                      </div>
+                    </div>
+                    {cards.weight.delta != null && (
+                      <div className="font-mono mt-2" style={{ color: palette.textMuted, fontSize: 11 }}>
+                        Weight from first log: {cards.weight.delta > 0 ? "+" : ""}{cards.weight.delta} lb. Full history stays in Progress.
+                      </div>
+                    )}
+                  </Panel>
+                  {missed.length > 0 && (
+                    <Panel className="mb-3">
+                      <div className="font-mono" style={{ color: palette.text, fontSize: 13, lineHeight: 1.45 }}>{catchUpCopy(missed)}</div>
+                      <div className="mt-2">
+                        <Button onClick={() => { goToDate(missed[0]); setView("book"); }} size="sm" full>Catch up {shortDate(missed[0])}</Button>
+                      </div>
+                    </Panel>
+                  )}
+                  <Panel className="mb-3">
+                    <Label>Quick log</Label>
+                    <div className="flex gap-2 mb-2">
+                      <Button onClick={copyYesterdayFoods} variant="ghost" size="sm" grow>Copy yesterday</Button>
+                      <Button onClick={() => setView("book")} size="sm" grow>Open log</Button>
+                    </div>
+                    <div className="flex gap-1 mb-2">
+                      <NumInput value={quickAdd.calories} onChange={(v) => setQuickAdd({ ...quickAdd, calories: v })} placeholder="kcal" wide />
+                      <NumInput value={quickAdd.protein} onChange={(v) => setQuickAdd({ ...quickAdd, protein: v })} placeholder="protein" wide />
+                      <Button onClick={submitQuickAdd} size="sm">Add</Button>
+                    </div>
+                    {recents.length > 0 && (
+                      <div className="flex flex-wrap gap-1">
+                        {recents.map((food) => (
+                          <button key={food.name} type="button" onClick={() => logRecentFood(food)} className="rounded-full px-2 py-1 text-xs" style={{ background: palette.panelAlt, color: palette.text, border: `1px solid ${palette.border}` }}>
+                            {food.name}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </Panel>
+                </>
+              );
+            })()}
+
             {/* Water / Steps — quick-added to whichever day is currently selected */}
             <div className="grid grid-cols-2 gap-2 mb-2">
               <Panel>
@@ -3710,6 +3867,19 @@ export default function MacroConsole() {
                 </div>
                 <div className="font-mono" style={{ color: palette.text, fontSize: 16, fontWeight: 600 }}>
                   {(dayData.steps || 0).toLocaleString()}<span style={{ color: palette.textFaint, fontSize: 10, fontWeight: 400 }}>/{targets.steps.toLocaleString()}</span>
+                </div>
+                <div className="flex gap-1 mt-2">
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    value={stepsDraft}
+                    onChange={(e) => setStepsDraft(e.target.value)}
+                    placeholder="Type steps"
+                    aria-label="Type today's steps"
+                    className="font-mono rounded-lg px-2 py-1 text-xs outline-none border flex-1 min-w-0"
+                    style={{ background: palette.panelAlt, borderColor: palette.border, color: palette.text }}
+                  />
+                  <button type="button" onClick={() => stepsDraft !== "" && setStepsTotal(stepsDraft)} className="font-display uppercase rounded-lg px-2" style={{ color: palette.amber, border: `1px solid ${palette.amber}`, fontSize: 10 }}>Set</button>
                 </div>
               </Panel>
             </div>
@@ -3770,6 +3940,24 @@ export default function MacroConsole() {
             ) : (
             <>
             <div style={{ pointerEvents: dayData.locked ? "none" : "auto", opacity: dayData.locked ? 0.6 : 1, transition: "opacity 0.3s ease" }}>
+            <Panel className="mb-3">
+              <Label>Fast log</Label>
+              <div className="flex gap-2 mb-2">
+                <Button onClick={copyYesterdayFoods} variant="ghost" size="sm" grow>Copy yesterday</Button>
+              </div>
+              <div className="flex gap-1 mb-2">
+                <NumInput value={quickAdd.calories} onChange={(v) => setQuickAdd({ ...quickAdd, calories: v })} placeholder="kcal" wide />
+                <NumInput value={quickAdd.protein} onChange={(v) => setQuickAdd({ ...quickAdd, protein: v })} placeholder="protein g" wide />
+                <Button onClick={submitQuickAdd} size="sm">Add</Button>
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {recentLoggedFoods(daysRef.current, dayData.foods).map((food) => (
+                  <button key={`book-${food.name}`} type="button" onClick={() => logRecentFood(food)} className="rounded-full px-2 py-1 text-xs" style={{ background: palette.panelAlt, color: palette.text, border: `1px solid ${palette.border}` }}>
+                    {food.name}
+                  </button>
+                ))}
+              </div>
+            </Panel>
             {/* Log an item */}
             <Panel className="mb-3">
               <div className="flex items-center justify-between mb-2">
@@ -4226,10 +4414,47 @@ export default function MacroConsole() {
 
         {view === "progress" && (
           <>
-            <div className="flex gap-1 mb-4">
+              <div className="flex gap-1 mb-4">
               <Button onClick={() => setProgressSubView("body")} variant={progressSubView === "body" ? "primary" : "ghost"} size="sm" grow>Body</Button>
+              <Button onClick={() => setProgressSubView("history")} variant={progressSubView === "history" ? "primary" : "ghost"} size="sm" grow>History</Button>
               <Button onClick={() => setProgressSubView("photos")} variant={progressSubView === "photos" ? "primary" : "ghost"} size="sm" grow>Photos</Button>
             </div>
+            {progressSubView === "history" && (
+              <Panel className="mb-3">
+                <Label>Full history</Label>
+                <div className="font-mono mb-2" style={{ color: palette.textFaint, fontSize: 11 }}>
+                  Every logged day stays here, including older weigh-ins, meals, water, steps, and workouts. Backup and export include the same records.
+                </div>
+                {historyRows(history).length === 0 ? (
+                  <div className="font-mono" style={{ color: palette.textFaint, fontSize: 12 }}>No history yet.</div>
+                ) : historyRows(history).map((row) => {
+                  const detail = dayDetail(daysRef.current, row.date);
+                  const open = historyOpenDate === row.date;
+                  return (
+                    <div key={row.date} className="rounded-lg mb-1" style={{ background: palette.panelAlt }}>
+                      <button type="button" onClick={() => setHistoryOpenDate(open ? null : row.date)} className="w-full text-left px-3 py-2">
+                        <div className="text-sm" style={{ color: palette.text }}>{prettyDate(row.date)}</div>
+                        <div className="font-mono" style={{ color: palette.textFaint, fontSize: 11 }}>
+                          {Math.round(row.calories || 0)} kcal · {Math.round(row.protein || 0)}P
+                          {row.weight != null ? ` · ${row.weight} lb` : ""}
+                          {row.water ? ` · ${row.water} ml` : ""}
+                          {row.steps != null ? ` · ${row.steps} steps` : ""}
+                          {row.workoutDone ? " · trained" : ""}
+                        </div>
+                      </button>
+                      {open && (
+                        <div className="px-3 pb-2">
+                          {((detail && detail.day && detail.day.foods) || []).map((food) => (
+                            <div key={food.id || food.name} className="font-mono" style={{ color: palette.textMuted, fontSize: 11 }}>{food.name} · {Math.round(food.calories || 0)} kcal</div>
+                          ))}
+                          <button type="button" onClick={() => { goToDate(row.date); setView("book"); }} className="font-display uppercase mt-2" style={{ color: palette.amber, fontSize: 11 }}>Open this day</button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </Panel>
+            )}
             {progressSubView === "body" && (
             <>
             <Panel className="mb-3">
@@ -4436,6 +4661,27 @@ export default function MacroConsole() {
                 )}
               </>
             )}
+
+            {(() => {
+              const muscleTrend = [...bodyComp].sort((a, b) => a.date.localeCompare(b.date)).filter((e) => e.muscleMass != null).map((e) => ({ ...e, label: shortDate(e.date) }));
+              if (muscleTrend.length < 2) return null;
+              return (
+                <Panel className="mb-3">
+                  <Label>Muscle · last {muscleTrend.length} scans</Label>
+                  <div style={{ height: 140 }}>
+                    <ResponsiveContainer width="100%" height="100%">
+                      <LineChart data={muscleTrend} margin={{ top: 4, right: 8, left: 0, bottom: 0 }}>
+                        <CartesianGrid stroke={palette.border} strokeDasharray="3 3" vertical={false} />
+                        <XAxis dataKey="label" tick={{ fill: palette.textFaint, fontSize: 10 }} axisLine={{ stroke: palette.border }} tickLine={false} />
+                        <YAxis tick={{ fill: palette.textFaint, fontSize: 10 }} axisLine={false} tickLine={false} width={46} domain={["dataMin - 2", "dataMax + 2"]} />
+                        <Tooltip contentStyle={{ background: palette.panelAlt, border: `1px solid ${palette.border}`, borderRadius: 8, fontSize: 12 }} labelStyle={{ color: palette.text }} />
+                        <Line type="monotone" dataKey="muscleMass" stroke={palette.steel} strokeWidth={2} dot={{ r: 2 }} connectNulls={false} />
+                      </LineChart>
+                    </ResponsiveContainer>
+                  </div>
+                </Panel>
+              );
+            })()}
 
             {bodyFatTrend.length > 1 && (
               <Panel className="mb-3">
@@ -4901,6 +5147,30 @@ export default function MacroConsole() {
                 </div>
               ))}
 
+              {(() => {
+                const suggested = suggestedProgramme(todayStr());
+                const applied = programmeAlreadyApplied(workoutDays, todayStr());
+                if (applied || programmeDismissed === suggested.id) return null;
+                return (
+                  <Panel className="mb-3">
+                    <Label>{suggested.title}</Label>
+                    <div className="font-mono mb-2" style={{ color: palette.textMuted, fontSize: 12, lineHeight: 1.45 }}>{suggested.summary}</div>
+                    <div className="font-mono mb-2" style={{ color: palette.textFaint, fontSize: 11, lineHeight: 1.45 }}>
+                      {programmePhase(todayStr()) === "january" || todayStr() >= JANUARY_START
+                        ? "January plan is ready."
+                        : "Use the lighter December restart now. Switch to the January plan from 4 January."}
+                    </div>
+                    {PROGRESSION_RULES.slice(0, 3).map((rule) => (
+                      <div key={rule} className="font-mono mb-1" style={{ color: palette.textFaint, fontSize: 11 }}>{rule}</div>
+                    ))}
+                    <div className="flex gap-2 mt-2">
+                      <Button onClick={applySuggestedProgramme} size="sm" grow>Use this plan</Button>
+                      <Button onClick={() => { setProgrammeDismissed(suggested.id); try { localStorage.setItem("macroConsole.ui.programmeDismissed", suggested.id); } catch (e) {} }} variant="ghost" size="sm" grow>Keep current</Button>
+                    </div>
+                  </Panel>
+                );
+              })()}
+
               {workoutSubView === "log" && !day ? (
                 <Panel>
                   <div className="font-mono" style={{ color: palette.textFaint, fontSize: 12 }}>
@@ -5143,6 +5413,24 @@ export default function MacroConsole() {
             <div className="mt-5">
               <Button onClick={saveTargets} full>Save targets</Button>
             </div>
+            {(() => {
+              const suggestion = suggestNutrition(latestBodySnapshot(bodyComp, history), targets);
+              if (!suggestion.ready) {
+                return <div className="font-mono mt-3" style={{ color: palette.textFaint, fontSize: 11 }}>{suggestion.reason}</div>;
+              }
+              return (
+                <div className="mt-3 rounded-lg p-3" style={{ background: palette.panelAlt, border: `1px solid ${palette.border}` }}>
+                  <div className="font-display uppercase mb-1" style={{ color: palette.amber, fontSize: 11, letterSpacing: "0.06em" }}>Suggestion</div>
+                  <div className="font-mono" style={{ color: palette.text, fontSize: 12, lineHeight: 1.45 }}>
+                    {suggestion.calories} kcal · {suggestion.protein}g protein · {suggestion.carbs}g carbs · {suggestion.fat}g fat
+                  </div>
+                  <div className="font-mono mt-1" style={{ color: palette.textFaint, fontSize: 11, lineHeight: 1.45 }}>{suggestion.why} {suggestion.note}</div>
+                  <div className="mt-2">
+                    <Button onClick={applyNutritionSuggestion} variant="ghost" size="sm" full>Apply suggestion</Button>
+                  </div>
+                </div>
+              );
+            })()}
             <PlanEditors
               palette={palette}
               milestones={milestones}

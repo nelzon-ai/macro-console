@@ -49,7 +49,7 @@ After that, the phone syncs on its own a couple of seconds after you save a day,
 
 Each sync reads the private repo, merges that with the phone, then writes the combined backup. A meal, workout, weigh-in, or measurement added in the repo shows up on the phone. A row that exists on only one side is kept. The app does not treat "missing from the file" as a delete, so clearing the phone and then syncing brings the private repo's rows back. To remove a row, add a delete entry (see below). If the same row was edited on both sides, the newer `updatedAt` wins, and the other copy is kept inside `conflicts` in `data/latest.json` so it is not thrown away. Water and steps are the exception: the higher total is kept when the other change is a meal or a blank day. A lower total is kept only when that water or steps edit itself is the newer one. The lower copy is still stored under `conflicts`.
 
-If GitHub cannot be reached, or `data/latest.json` is not valid JSON, the phone uploads its own copy as before and does not change the logs already on the phone.
+If GitHub cannot be reached, or `data/latest.json` cannot be read, the phone keeps its own logs and does not overwrite the private backup. Sync tries again later. Older rows already in the private repo stay there.
 
 Targets and the rest of the plan stay as they are on the phone unless an inbox file includes a `settings` object. The shape for that object is in [SETTINGS.md](SETTINGS.md). Do not put a filled-in settings file in this public repo.
 
